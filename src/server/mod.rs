@@ -355,6 +355,45 @@ fn handle(
         result["incomplete_details"] = json!({"reason": "max_output_tokens"});
     }
 
+    let mut items = Vec::new();
+    for (i, text) in out.commentary.iter().enumerate() {
+        let id = format!("{mid}_{i}");
+        let mut note = json!({"id":id,"type":"message","role":"assistant","phase":"commentary","status":"in_progress","content":[]});
+        let mut body = part.clone();
+        if let Some(s) = &mut stream {
+            s.send(
+                "response.output_item.added",
+                json!({"output_index":i,"item":note}),
+            )?;
+            s.send(
+                "response.content_part.added",
+                json!({"item_id":id,"output_index":i,"content_index":0,"part":body}),
+            )?;
+            s.send(
+                "response.output_text.delta",
+                json!({"item_id":id,"output_index":i,"content_index":0,"delta":text,"logprobs":[]}),
+            )?;
+        }
+        body["text"] = json!(text);
+        note["content"] = json!([body]);
+        note["status"] = "completed".into();
+        if let Some(s) = &mut stream {
+            s.send(
+                "response.output_text.done",
+                json!({"item_id":id,"output_index":i,"content_index":0,"text":text,"logprobs":[]}),
+            )?;
+            s.send(
+                "response.content_part.done",
+                json!({"item_id":id,"output_index":i,"content_index":0,"part":body}),
+            )?;
+            s.send(
+                "response.output_item.done",
+                json!({"output_index":i,"item":note}),
+            )?;
+        }
+        items.push(note);
+    }
+    let index = items.len();
     match item {
         Reply::Text(text) => {
             if input.tools.enabled()
@@ -362,15 +401,15 @@ fn handle(
             {
                 s.send(
                     "response.output_item.added",
-                    json!({"output_index": 0, "item": message}),
+                    json!({"output_index": index, "item": message}),
                 )?;
                 s.send(
                     "response.content_part.added",
-                    json!({"item_id": mid, "output_index": 0, "content_index": 0, "part": part}),
+                    json!({"item_id": mid, "output_index": index, "content_index": 0, "part": part}),
                 )?;
                 s.send(
                     "response.output_text.delta",
-                    json!({"item_id": mid, "output_index": 0, "content_index": 0, "delta": text, "logprobs": []}),
+                    json!({"item_id": mid, "output_index": index, "content_index": 0, "delta": text, "logprobs": []}),
                 )?;
             }
             part["text"] = text.into();
@@ -389,15 +428,15 @@ fn handle(
             if let Some(s) = &mut stream {
                 s.send(
                     "response.output_item.added",
-                    json!({"output_index": 0, "item": message}),
+                    json!({"output_index": index, "item": message}),
                 )?;
                 s.send(
                     "response.function_call_arguments.delta",
-                    json!({"item_id": id, "output_index": 0, "delta": arguments}),
+                    json!({"item_id": id, "output_index": index, "delta": arguments}),
                 )?;
                 s.send(
                     "response.function_call_arguments.done",
-                    json!({"item_id": id, "output_index": 0, "arguments": arguments, "name": name}),
+                    json!({"item_id": id, "output_index": index, "arguments": arguments, "name": name}),
                 )?;
             }
             message["arguments"] = arguments.into();
@@ -406,17 +445,18 @@ fn handle(
 
     message["status"] = status.into();
     result["status"] = status.into();
-    result["output"] = json!([message]);
+    items.push(message.clone());
+    result["output"] = json!(items);
     result["usage"] = json!({
         "input_tokens": out.input_count,
         "output_tokens": out.count,
         "total_tokens": out.input_count + out.count,
         "input_tokens_details": {"cached_tokens": out.cached},
-        "output_tokens_details": {"reasoning_tokens": 0},
+        "output_tokens_details": {"reasoning_tokens": out.reasoning_tokens},
     });
 
     if let Some(mut messages) = history {
-        messages.push(message.clone());
+        messages.extend(items);
         *stored = Some(Stored {
             response: result.clone(),
             messages,
@@ -427,16 +467,16 @@ fn handle(
         if message["type"] == "message" {
             s.send(
                 "response.output_text.done",
-                json!({"item_id": mid, "output_index": 0, "content_index": 0, "text": part["text"], "logprobs": []}),
+                json!({"item_id": mid, "output_index": index, "content_index": 0, "text": part["text"], "logprobs": []}),
             )?;
             s.send(
                 "response.content_part.done",
-                json!({"item_id": mid, "output_index": 0, "content_index": 0, "part": part}),
+                json!({"item_id": mid, "output_index": index, "content_index": 0, "part": part}),
             )?;
         }
         s.send(
             "response.output_item.done",
-            json!({"output_index": 0, "item": message}),
+            json!({"output_index": index, "item": message}),
         )?;
         s.send(&format!("response.{status}"), json!({"response": result}))?;
         s.end()

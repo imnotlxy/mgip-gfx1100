@@ -145,8 +145,10 @@ fn patchify(a: &RgbImage, b: &RgbImage, pool: usize) -> FrameGroup {
     }
 }
 
-fn escape(text: &str) -> String {
+pub(super) fn escape(text: &str) -> String {
     text.replace("<|", "< |")
+        .replace("<image>", "< image>")
+        .replace("<video>", "< video>")
 }
 
 fn content(value: &Value, media: &mut Vec<FrameGroup>) -> Result<String> {
@@ -245,11 +247,20 @@ impl Input {
 
         let mut media = vec![];
         let mut text = String::from("<|begin_of_text|><|start|>system<|message|>");
+        let first = &req["input"][0];
+        let merge_first =
+            tools.enabled() && matches!(first["role"].as_str(), Some("system" | "developer"));
+        if tools.enabled() {
+            text += "You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\n";
+        }
         if let Some(s) = req["instructions"].as_str() {
             text += &escape(s);
             text += "\n\n";
         }
-        text += "Reasoning strength: 8.";
+        if merge_first {
+            text += &content(&first["content"], &mut media)?;
+            text += "\n\n";
+        }
         text += &tools.system();
         text += "<|eot|>";
 
@@ -257,27 +268,38 @@ impl Input {
             Value::String(s) => text += &format!("<|start|>user<|message|>{}<|eot|>", escape(s)),
             Value::Array(messages) if !messages.is_empty() => {
                 let mut calls = std::collections::HashMap::new();
-                for m in messages {
-                    if let Some(s) = tools::history(m, &mut calls)? {
+                for (i, m) in messages.iter().enumerate().skip(usize::from(merge_first)) {
+                    let consecutive = messages.get(i + 1).is_some_and(|next| {
+                        next["type"] == "function_call" || next["role"] == "assistant"
+                    });
+                    if let Some(s) = tools::history(m, &mut calls, consecutive)? {
                         text += &s;
                         continue;
                     }
                     let role = match m["role"].as_str() {
                         Some("user") => "user",
+                        Some("assistant") if m["phase"] == "commentary" || consecutive => {
+                            "assistant to=commentary"
+                        }
                         Some("assistant") => "assistant to=user",
                         Some("system") => "system",
                         Some("developer") => "developer",
                         _ => bail!("unsupported message role"),
                     };
+                    let end = if role == "assistant to=commentary" {
+                        "<|eom|>"
+                    } else {
+                        "<|eot|>"
+                    };
                     text += &format!(
-                        "<|start|>{role}<|message|>{}<|eot|>",
+                        "<|start|>{role}<|message|>{}{end}",
                         content(&m["content"], &mut media)?
                     );
                 }
             }
             _ => bail!("input must be a string or nonempty list of messages"),
         }
-        text += &tools.header();
+        text += tools.header();
 
         let enc = tok.encode(text, false).map_err(anyhow::Error::from_boxed)?;
         let tokens = enc.get_ids().to_vec();

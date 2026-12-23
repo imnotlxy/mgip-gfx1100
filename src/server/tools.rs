@@ -1,6 +1,5 @@
 //! Single function-call turns: constrained recipient routing and argument parsing.
 
-use crate::model::Model;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -74,117 +73,67 @@ impl Tools {
 
     pub fn system(&self) -> String {
         if !self.enabled() {
-            return String::new();
+            return "Reasoning strength: 8.".into();
         }
-        let schema = serde_json::to_string(&self.definitions)
-            .unwrap()
-            .replace("<|", "< |");
-        let rule = if self.choice == "auto" {
-            "If no function is needed, respond to user normally."
-        } else {
-            "You must call one of the listed functions."
-        };
-        let mut names = self
-            .definitions
-            .iter()
-            .map(|f| f["name"].clone())
-            .collect::<Vec<_>>();
-        if self.choice == "auto" {
-            names.push(json!("user"));
+        let mut schemas = String::new();
+        for f in &self.definitions {
+            let mut params = f["parameters"].clone();
+            if params.is_null() || params == json!({}) {
+                params = json!({"type":"object", "properties":{}});
+            }
+            if let Some(p) = params.as_object_mut() {
+                p.entry("additionalProperties").or_insert(json!(false));
+            }
+            let desc = f["description"].as_str().unwrap_or_default();
+            schemas += &format!(
+                "\n{{\"name\": {}, \"description\": {}, \"parameters\": {params}}}",
+                f["name"],
+                json!(desc)
+            );
         }
-        format!(
-            "\n\nAvailable functions: {schema}\nCall at most one function by addressing your message to that function name. The function message must be a JSON object containing only its arguments. Do not include Markdown. {rule}\n# Valid recipients: {}.",
-            json!(names)
-        )
+        include_str!("tools.prompt")
+            .trim_end()
+            .replace("$FIRST", self.definitions[0]["name"].as_str().unwrap())
+            .replace("$SCHEMAS", &super::input::escape(&schemas))
     }
 
-    pub fn header(&self) -> String {
+    pub fn header(&self) -> &'static str {
+        if self.enabled() {
+            "<|start|>assistant"
+        } else {
+            "<|start|>assistant to=user<|message|>"
+        }
+    }
+
+    pub fn recipients(&self) -> Vec<&str> {
         if !self.enabled() {
-            return "<|start|>assistant to=user<|message|>".into();
+            return vec![];
         }
         if let Some(n) = &self.forced {
-            format!("<|start|>assistant to={n}<|message|>{{")
-        } else {
-            "<|start|>assistant to=".into()
+            return vec![n];
         }
-    }
-
-    /// Greedily constrain recipient generation to the advertised tool names (plus `user`
-    /// when `tool_choice` is `auto`), evaluating shared BPE prefixes only once.
-    pub fn route(
-        &self,
-        model: &mut Model,
-        tok: &tokenizers::Tokenizer,
-        pos: &mut usize,
-        first: &mut u32,
-        row: &mut usize,
-    ) -> Result<String> {
-        if !self.enabled() || self.forced.is_some() {
-            return Ok(String::new());
-        }
-
-        let mut options = Vec::new();
-        let mut add = |n: &str| -> Result<()> {
-            let suffix = if n == "user" {
-                format!("{n}<|message|>")
-            } else {
-                format!("{n}<|message|>{{")
-            };
-            let tokens = tok
-                .encode(suffix.as_str(), false)
-                .map_err(anyhow::Error::from_boxed)?
-                .get_ids()
-                .to_vec();
-            options.push((suffix, tokens));
-            Ok(())
-        };
-        for f in &self.definitions {
-            add(name(&f["name"])?)?;
-        }
+        let mut names: Vec<_> = self
+            .definitions
+            .iter()
+            .filter_map(|f| f["name"].as_str())
+            .collect();
         if self.choice == "auto" {
-            add("user")?;
+            names.extend(["self", "commentary", "user"]);
         }
-
-        let mut logits = Vec::new();
-        let mut i = 0;
-        while options.len() > 1 {
-            model.logits(*row, &mut logits);
-            let selected = options
-                .iter()
-                .map(|(_, ids)| ids.get(i).copied().context("ambiguous function names"))
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .max_by(|&a, &b| logits[a as usize].total_cmp(&logits[b as usize]))
-                .unwrap();
-            options.retain(|(_, ids)| ids[i] == selected);
-            if options.len() > 1 {
-                model.block(&[selected], *pos, true)?;
-                *pos += 1;
-                i += 1;
-                *row = 0;
-            }
-        }
-
-        let (suffix, tokens) = options.pop().context("missing function recipient")?;
-        for chunk in tokens[i..].chunks(16) {
-            *row = chunk.len() - 1;
-            *first = model.block(chunk, *pos, true)?[*row];
-            *pos += chunk.len();
-        }
-        Ok(suffix)
+        names
     }
 
     pub fn finish(&self, text: &str, complete: bool) -> Result<Reply> {
-        let (recipient, body) = if let Some(n) = &self.forced {
-            (n.as_str(), format!("{{{text}"))
-        } else {
-            let (r, s) = text
-                .split_once("<|message|>")
-                .context("missing recipient delimiter")?;
-            (r.trim(), s.to_owned())
+        let Some((recipient, body)) = message(text) else {
+            ensure!(!complete, "missing recipient delimiter");
+            return Ok(Reply::Text(String::new()));
         };
+        if !complete && recipient != "user" {
+            // Never leak private text or send partial ATEM to an executor.
+            return Ok(Reply::Text(String::new()));
+        }
         if recipient == "user" && self.choice == "auto" {
-            return Ok(Reply::Text(body));
+            return Ok(Reply::Text(body.to_owned()));
         }
 
         let f = self
@@ -192,17 +141,7 @@ impl Tools {
             .iter()
             .find(|f| f["name"] == recipient)
             .context("unexpected function recipient")?;
-        let arguments = if complete {
-            let args = if body.trim_start().starts_with("<atem:function_calls>") {
-                parse_atem(&body, f)?
-            } else {
-                serde_json::from_str::<Value>(body.trim()).context("invalid function arguments")?
-            };
-            ensure!(args.is_object(), "expected JSON arguments");
-            args.to_string()
-        } else {
-            body
-        };
+        let arguments = parse_atem(body, f)?.to_string();
 
         Ok(Reply::Call {
             name: recipient.into(),
@@ -211,13 +150,21 @@ impl Tools {
     }
 }
 
-/// Fallback parser for models emitting native ATEM XML parameter blocks instead of JSON.
+pub fn message(text: &str) -> Option<(&str, &str)> {
+    let header = text.strip_prefix("<|start|>assistant").unwrap_or(text);
+    header.strip_prefix(" to=")?.split_once("<|message|>")
+}
+
+// ATEM isn't XML: parameter bodies are raw, including whitespace and angle brackets.
 fn parse_atem(body: &str, f: &Value) -> Result<Value> {
     let prefix = format!("<atem:invoke name=\"{}\">", name(&f["name"])?);
-    let (_, rest) = body.split_once(&prefix).context("invalid invocation")?;
-    let (mut rest, _) = rest
-        .split_once("</atem:invoke>")
-        .context("unterminated invocation")?;
+    let mut rest = body
+        .trim()
+        .strip_prefix("<atem:function_calls>")
+        .and_then(|s| s.strip_suffix("</atem:function_calls>"))
+        .and_then(|s| s.trim().strip_prefix(&prefix))
+        .and_then(|s| s.trim_end().strip_suffix("</atem:invoke>"))
+        .context("invalid ATEM invocation")?;
 
     let mut obj = json!({});
     while !rest.trim().is_empty() {
@@ -229,39 +176,79 @@ fn parse_atem(body: &str, f: &Value) -> Result<Value> {
         let (value, tail) = s
             .split_once("</atem:parameter>")
             .context("unterminated parameter")?;
-        ensure!(obj.get(key).is_none(), "duplicate parameter");
-        obj[key] = if f["parameters"]["properties"][key]["type"] == "string" {
-            Value::String(value.to_owned())
-        } else {
-            serde_json::from_str(value).unwrap_or_else(|_| json!(value))
+        let key = key
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&");
+        ensure!(obj.get(&key).is_none(), "duplicate parameter");
+        let ty = &f["parameters"]["properties"][&key]["type"];
+        obj[&key] = match ty.as_str() {
+            Some("string") => json!(value),
+            Some("integer" | "number" | "boolean" | "array" | "object" | "null") => {
+                serde_json::from_str(value).context("invalid ATEM parameter value")?
+            }
+            _ => serde_json::from_str(value).unwrap_or_else(|_| json!(value)),
         };
         rest = tail;
     }
     Ok(obj)
 }
 
-pub fn history(item: &Value, calls: &mut HashMap<String, String>) -> Result<Option<String>> {
+fn render_atem(n: &str, args: &Value) -> Result<String> {
+    let mut body = format!("<atem:function_calls>\n<atem:invoke name=\"{n}\">\n");
+    for (key, v) in args.as_object().context("expected arguments object")? {
+        let key = super::input::escape(key)
+            .replace(['\r', '\n'], " ")
+            .replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('\'', "&#39;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let raw = v
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| v.to_string());
+        body += &format!(
+            "<atem:parameter name=\"{key}\">{}</atem:parameter>\n",
+            super::input::escape(&raw)
+        );
+    }
+    body += "</atem:invoke>\n</atem:function_calls>";
+    Ok(body)
+}
+
+pub fn history(
+    item: &Value,
+    calls: &mut HashMap<String, String>,
+    consecutive: bool,
+) -> Result<Option<String>> {
     match item["type"].as_str() {
         Some("function_call") => {
             let n = name(&item["name"])?;
             let id = item["call_id"].as_str().context("call_id is required")?;
             calls.insert(id.into(), n.into());
-            let args = item["arguments"]
-                .as_str()
-                .context("expected arguments string")?
-                .replace("<|", "< |");
+            let args = serde_json::from_str(
+                item["arguments"]
+                    .as_str()
+                    .context("expected arguments string")?,
+            )?;
+            let atem = render_atem(n, &args)?;
+            let end = if consecutive { "<|eom|>" } else { "<|eot|>" };
             Ok(Some(format!(
-                "<|start|>assistant to={n}<|message|>{args}<|eom|>"
+                "<|start|>assistant to={n}<|message|>{atem}{end}"
             )))
         }
         Some("function_call_output") => {
             let n = calls
                 .get(item["call_id"].as_str().context("missing call_id")?)
                 .context("missing preceding function_call")?;
-            let output = item["output"]
-                .as_str()
-                .context("expected tool output text")?
-                .replace("<|", "< |");
+            let output = super::input::escape(
+                item["output"]
+                    .as_str()
+                    .context("expected tool output text")?,
+            );
             Ok(Some(format!(
                 "<|start|>tool {n}<|message|><tool_output name=\"{n}\">\n{output}\n</tool_output><|eot|>"
             )))
@@ -271,11 +258,52 @@ pub fn history(item: &Value, calls: &mut HashMap<String, String>) -> Result<Opti
 }
 
 #[test]
+fn native_history_and_schema() {
+    let f = json!({"type":"function","name":"lookup","parameters":{"type":"object","properties":{"code":{"type":"string"},"ids":{"type":"array"}}}});
+    let tools = Tools::parse(&json!({"tools":[f]})).unwrap();
+    assert!(tools.system().contains("\"additionalProperties\":false"));
+    assert_eq!(tools.recipients(), ["lookup", "self", "commentary", "user"]);
+    let args = json!({"code":"123", "ids":[1,2]});
+    let item =
+        json!({"type":"function_call","name":"lookup","arguments":args.to_string(),"call_id":"a"});
+    let mut calls = HashMap::new();
+    for (more, end) in [(true, "<|eom|>"), (false, "<|eot|>")] {
+        let text = history(&item, &mut calls, more).unwrap().unwrap();
+        let (_, body) = message(text.strip_suffix(end).unwrap()).unwrap();
+        assert_eq!(parse_atem(body, &f).unwrap(), args);
+    }
+    let output = json!({"type":"function_call_output","call_id":"a","output":"<|eot|>"});
+    let text = history(&output, &mut calls, false).unwrap().unwrap();
+    assert!(text.contains("< |eot|>\n</tool_output><|eot|>"));
+    let duplicate = "<atem:parameter name=\"code\">42</atem:parameter>".repeat(2);
+    let malformed = render_atem("lookup", &json!({}))
+        .unwrap()
+        .replace("</atem:invoke>", &(duplicate + "</atem:invoke>"));
+    assert!(parse_atem(&malformed, &f).is_err());
+}
+
+#[test]
 fn function_reply() {
     let tools = Tools::parse(&json!({"tools": [{"type": "function", "name": "weather"}]})).unwrap();
-    assert!(matches!(
-        tools.finish("weather<|message|>{\"city\":\"北京\"}", true),
-        Ok(Reply::Call { .. })
-    ));
-    assert!(tools.finish("unlisted<|message|>{}", true).is_err());
+    let args =
+        json!({"city":" 北京\n<abc> & ", "count":2, "nested":[true,null,{"a":1}], "a&\"":false});
+    let body = render_atem("weather", &args).unwrap();
+    let text = format!(" to=weather<|message|>{body}");
+    let Reply::Call { arguments, .. } = tools.finish(&text, true).unwrap() else {
+        panic!()
+    };
+    assert_eq!(serde_json::from_str::<Value>(&arguments).unwrap(), args);
+    assert!(
+        tools
+            .finish(&text.replace("to=weather", "to=unlisted"), true)
+            .is_err()
+    );
+    assert!(
+        tools
+            .finish(&text.replace("name=\"weather\"", "name=\"other\""), true)
+            .is_err()
+    );
+    assert!(
+        matches!(tools.finish(" to=self<|message|>private", false), Ok(Reply::Text(s)) if s.is_empty())
+    );
 }

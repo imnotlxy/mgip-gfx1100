@@ -31,9 +31,12 @@ def request(method, path, data=None, expected=200):
         assert events[0]['type'] == 'response.created'
         result = events[-1]['response']
         assert events[-1]['type'] == 'response.' + result['status']
-        item = result['output'][0]
-        deltas = ''.join(e['delta'] for e in events if 'delta' in e)
-        assert deltas == (item['arguments'] if item['type'] == 'function_call' else item['content'][0]['text'])
+        for i, item in enumerate(result['output']):
+            parts = [e for e in events if e.get('output_index') == i]
+            assert parts[0]['type'] == 'response.output_item.added'
+            assert parts[-1]['type'] == 'response.output_item.done' and parts[-1]['item'] == item
+            deltas = ''.join(e['delta'] for e in parts if 'delta' in e)
+            assert deltas == (item['arguments'] if item['type'] == 'function_call' else item['content'][0]['text'])
         return result
     return json.loads(res.read())
 
@@ -45,7 +48,7 @@ def run(prompt, n=96, **kwargs):
     elapsed = time.monotonic() - start
     u = r['usage']
     assert u['output_tokens'] <= n
-    item = r['output'][0]
+    item = r['output'][-1]
     body = item.get('arguments') if item['type'] == 'function_call' else item['content'][0]['text']
     print(f"{u['input_tokens']} in ({u['input_tokens_details']['cached_tokens']} cached), "
           f"{u['output_tokens']} out, {elapsed:.3f}s end-to-end: {body[:60]!r}", flush=True)
@@ -67,12 +70,13 @@ weather = {'type': 'function', 'name': 'get_weather', 'description': 'Find the w
 r = run('What is the weather in Paris?', tools=[weather], tool_choice='required', stream=True)
 assert r['output'][0]['name'] == 'get_weather'
 assert 'Paris' in json.loads(r['output'][0]['arguments'])['city']
-r = run('What is the weather in Paris?', tools=[weather], store=True)
-call = r['output'][0]
+r = run('What is the weather in Paris?', tools=[weather], store=True, stream=True)
+assert all(m.get('phase') == 'commentary' for m in r['output'][:-1])
+call = r['output'][-1]
 assert call['type'] == 'function_call' and call['name'] == 'get_weather'
 answer = run([dict(type='function_call_output', call_id=call['call_id'], output='19 C, sunny')],
              previous_response_id=r['id'], tools=[weather])
-assert '19' in answer['output'][0]['content'][0]['text']
+assert '19' in answer['output'][-1]['content'][0]['text']
 run('Name one planet.', 16, temperature=0.7, top_p=0.9, seed=42)
 code = 'Write a Python function for binary search.'
 for prompt in [code, '用中文介绍一下北京。']:
