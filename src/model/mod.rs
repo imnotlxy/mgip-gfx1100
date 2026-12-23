@@ -363,7 +363,6 @@ pub struct Model {
     ops: Ops,
     buf: [u64; 9],
     pub limit: usize,
-    pub force_draft: bool,
 }
 
 impl Model {
@@ -472,7 +471,6 @@ impl Model {
             layers,
             ops,
             limit,
-            force_draft: false,
             embedding: Linear::load(&w, "model.language_model.embed_tokens", VOCAB, D)?,
             head: Linear::load(&w, "lm_head", VOCAB, D)?,
             final_norm: w.get("model.language_model.norm.weight", "BF16", &[D])?,

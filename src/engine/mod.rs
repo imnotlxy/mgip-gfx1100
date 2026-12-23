@@ -1,4 +1,4 @@
-//! Autoregressive and adaptive speculative decoding loop.
+//! Autoregressive and fixed-width speculative decoding loop.
 
 mod sampling;
 
@@ -104,20 +104,6 @@ impl Headers {
     }
 }
 
-/// Choose speculative verification width from cumulative acceptance rate.
-/// A verification step costs ~30 ms vs ~20 ms for a single target step, so
-/// stay at 16 when advancing >= 3 tok/round, shrink to 8 above 1.6, and fall
-/// back to target-only decoding below 1.6 after a 4-round warmup.
-fn draft_width(rounds: usize, advanced: usize) -> usize {
-    if rounds < 4 || advanced >= rounds * 3 {
-        16
-    } else if advanced * 5 < rounds * 8 {
-        1
-    } else {
-        8
-    }
-}
-
 pub fn generate(
     model: &mut Model,
     tok: &Tokenizer,
@@ -171,7 +157,7 @@ pub fn generate(
         count += 1;
     }
 
-    let mut cap = if model.has_draft() { 16 } else { 1 };
+    let cap = if model.has_draft() { 16 } else { 1 };
     let mut draft_rounds = 0usize;
     let mut advanced = 0usize;
     let start = Instant::now();
@@ -202,10 +188,6 @@ pub fn generate(
         if verifying {
             draft_rounds += 1;
             advanced += count - before;
-            // Dropping to width 1 is terminal for this request because draft KV stops updating.
-            if !model.force_draft {
-                cap = draft_width(draft_rounds, advanced);
-            }
         }
     }
 
@@ -262,12 +244,4 @@ fn message_boundaries() {
     assert_eq!(notes, ["update"]);
     text.push_str("<|start|>assistant to=user<|message|>done");
     assert!(boundary(EOT, &mut text, &mut notes));
-}
-
-#[test]
-fn adaptive_draft_width() {
-    assert_eq!(draft_width(3, 3), 16);
-    assert_eq!(draft_width(4, 6), 1);
-    assert_eq!(draft_width(5, 8), 8);
-    assert_eq!(draft_width(5, 15), 16);
 }

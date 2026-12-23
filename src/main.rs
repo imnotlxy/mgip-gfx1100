@@ -20,9 +20,6 @@ struct Args {
     /// Optional DFlash-2 draft model directory (enables speculative decoding).
     #[arg(long)]
     draft: Option<PathBuf>,
-    /// Keep proposing 16 tokens even when speculative decoding has low acceptance.
-    #[arg(long, requires = "draft")]
-    force_draft: bool,
     /// Snapshot the last text prompt's sliding rings inside the KV budget.
     #[arg(long)]
     prefix_cache: bool,
@@ -57,7 +54,6 @@ fn main() -> Result<()> {
         args.draft.as_deref(),
         args.prefix_cache,
     )?;
-    model.force_draft = args.force_draft;
     eprintln!(
         "gfx1100 ready in {:.2}s; DFlash-2: {}",
         start.elapsed().as_secs_f64(),
