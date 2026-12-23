@@ -65,8 +65,7 @@ impl Linear {
     }
 
     fn apply(&self, op: &Ops, x: u64, out: u64, count: u32) {
-        // Draft projections always use the tiled INT8 layout, even for a one-token tail.
-        op.quant_at(x, self.groups as usize * 256, count, 0, false);
+        op.draft_quant(x, self.groups, count);
         self.apply_packed(op, out, count)
     }
 
@@ -138,6 +137,7 @@ struct Ops {
     gate_up: Kernel,
     gate_up_batch: Kernel,
     quantize: Kernel,
+    draft_quant: Kernel,
     amax: Kernel,
     matrix_i8: Kernel,
     scale: u64,
@@ -148,12 +148,10 @@ struct Ops {
     combine: Kernel,
     argmax: Kernel,
     scores: u64,
-    ids: u64,
     gemv: Kernel,
     mv_residual: Kernel,
     embed: Kernel,
     norm: Kernel,
-    swiglu: Kernel,
     qgkv_batch: Kernel,
     gqa: Kernel,
     tree_gqa: Kernel,
@@ -165,6 +163,16 @@ struct Ops {
 }
 
 impl Ops {
+    fn draft_quant(&self, x: u64, groups: u64, count: u32) {
+        assert!(matches!(groups, 16 | 26 | 130));
+        self.draft_quant.run_lds(
+            count,
+            if groups == 16 { 16 } else { 26 },
+            128,
+            &[x, self.packed, self.sums, self.scale, groups],
+        );
+    }
+
     fn quant(&self, x: u64, k: usize, count: u32) {
         self.quant_at(x, k, count, 0, count == 1);
     }
@@ -434,11 +442,11 @@ impl Model {
             parts: alloc(65536 * 16 * 4),
             combine: Kernel::get(c"combine.kd"),
             argmax: Kernel::get(c"argmax_tiles.kd"),
-            scores: alloc(128 * 16 * 4),
-            ids: alloc(128 * 16 * 4),
+            scores: alloc(2 * 128 * 16 * 4),
             gemv: Kernel::get(c"mv_i8.kd"),
             mv_residual: Kernel::get(c"mv_residual_quant.kd"),
             quantize: Kernel::get(c"quantize_a.kd"),
+            draft_quant: Kernel::get(c"draft_quant.kd"),
             merge_quant: Kernel::get(c"merge_quant.kd"),
             merge_quant_var: Kernel::get(c"merge_quant_var.kd"),
             swiglu_quant: Kernel::get(c"swiglu_quant.kd"),
@@ -458,7 +466,6 @@ impl Model {
             },
             embed: Kernel::get(c"embed.kd"),
             norm: Kernel::get(c"norm.kd"),
-            swiglu: Kernel::get(c"swiglu.kd"),
             qgkv_batch: Kernel::get(c"qgkv_batch.kd"),
             gqa: Kernel::get(c"gqa.kd"),
             tree_gqa: Kernel::get(c"tree_gqa.kd"),
@@ -577,7 +584,7 @@ impl Model {
             Tree::root(anchor)
         };
         let verified = self.forward(
-            &tree.tokens[..count],
+            tree.tokens(),
             pos,
             true,
             count > 1,
@@ -606,7 +613,7 @@ impl Model {
                 depth as u64,
             ],
         );
-        gpu::flush();
+        // The next draft/target submission consumes KV in order on the same queue.
     }
 
     pub fn block(&mut self, tokens: &[u32], pos: usize, predict: bool) -> Result<Vec<u32>> {
@@ -792,7 +799,8 @@ impl Model {
             op.norm.run(16 * count, &[hidden, self.final_norm, x, 3]);
             op.quant(x, D, count);
             self.head.target(op, up, count);
-            op.argmax.run(count * 128, &[up, op.scores, op.ids]);
+            let ids = op.scores + u64::from(count) * 128 * 4;
+            op.argmax.run(count * 128, &[up, op.scores, ids]);
         }
         gpu::flush();
         if !predict {
@@ -800,10 +808,9 @@ impl Model {
         }
 
         // Output scaling and tanh soft-cap are strictly increasing, so raw argmax is exact.
-        let mut scores = vec![0.; 128 * tokens.len()];
-        let mut ids = vec![0.; scores.len()];
-        gpu::read(op.scores, &mut scores);
-        gpu::read(op.ids, &mut ids);
+        let mut tiles = vec![0.; 2 * 128 * tokens.len()];
+        gpu::read(op.scores, &mut tiles);
+        let (scores, ids) = tiles.split_at(128 * tokens.len());
         scores
             .as_chunks::<128>()
             .0

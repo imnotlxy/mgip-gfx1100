@@ -4,7 +4,7 @@ use super::*;
 pub(super) const LINEAR: u64 = 0xfedc_ba98_7654_3210;
 
 pub struct Tree {
-    pub(super) tokens: [u32; 16],
+    tokens: [u32; 16],
     parent: [usize; 16],
     len: usize,
     pub(super) depths: u64,
@@ -22,6 +22,10 @@ impl Tree {
             paths: [0; 16],
             device: 0,
         }
+    }
+
+    pub(super) fn tokens(&self) -> &[u32] {
+        &self.tokens[..self.len]
     }
 
     pub fn child(&self, row: usize, token: u32) -> Option<usize> {
@@ -50,27 +54,38 @@ impl Tree {
         temperature: f32,
         chain: bool,
     ) -> Result<Self> {
-        ensure!((2..=16).contains(&width), "invalid verification width");
+        let max_depth = ids.len() / 16;
+        ensure!(
+            ids.len() == max_depth * 16
+                && edges.len() == max_depth * 256
+                && (2..=16).contains(&width)
+                && (1..width).contains(&max_depth)
+                && (!chain || max_depth == width - 1),
+            "invalid verification budget"
+        );
         let mut tree = Self::root(anchor);
         let mut frontier = [[f32::NEG_INFINITY; 16]; 16];
         let (mut rank, mut score) = (0, 0.0);
         for i in 1..width {
             let prev = i - 1;
             let slot = tree.depth(prev);
-            let start = slot * 256 + rank * 16;
-            let logits = &edges[start..start + 16];
-            ensure!(
-                logits.iter().all(|x| x.is_finite()),
-                "non-finite draft score"
-            );
-            let peak = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let row = &mut frontier[prev];
-            for (dst, &logit) in row.iter_mut().zip(logits) {
-                *dst = (logit - peak) / temperature;
-            }
-            let norm = row.iter().map(|x| x.exp()).sum::<f32>().ln();
-            for x in row {
-                *x += score - norm;
+            // Reserve one final output for the target's correction or bonus token.
+            if slot < max_depth {
+                let start = slot * 256 + rank * 16;
+                let logits = &edges[start..start + 16];
+                ensure!(
+                    logits.iter().all(|x| x.is_finite()),
+                    "non-finite draft score"
+                );
+                let peak = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let row = &mut frontier[prev];
+                for (dst, &logit) in row.iter_mut().zip(logits) {
+                    *dst = (logit - peak) / temperature;
+                }
+                let norm = row.iter().map(|x| x.exp()).sum::<f32>().ln();
+                for x in row {
+                    *x += score - norm;
+                }
             }
             let mut parent = prev;
             score = f32::NEG_INFINITY;
@@ -124,7 +139,7 @@ mod tests {
         edges[1] = 0.;
         edges[256 + 2] = 0.;
         edges[256 + 16 + 3] = 0.;
-        let t = Tree::build(42, 5, &edges, &ids, 1., false).unwrap();
+        let t = Tree::build(42, 5, &edges[..4 * 256], &ids[..4 * 16], 1., false).unwrap();
         assert_eq!(t.child(0, 1), Some(1));
         assert_eq!(t.child(0, 2), Some(2));
         assert_eq!(t.child(1, 19), Some(3));
@@ -135,14 +150,30 @@ mod tests {
     }
 
     #[test]
+    fn short_tail_spends_extra_rows_on_siblings() {
+        let ids: Vec<_> = (1..=16).map(f32::from_bits).collect();
+        let mut edges = [-100.; 256];
+        edges[0] = 0.;
+        let t = Tree::build(0, 16, &edges, &ids, 1., false).unwrap();
+        assert_eq!(t.tokens().len(), 16);
+        for i in 1..16 {
+            assert_eq!(t.depth(i), 1);
+            assert_eq!(t.child(0, i as u32), Some(i));
+        }
+        assert!(Tree::build(0, 16, &edges, &ids, 1., true).is_err());
+    }
+
+    #[test]
     fn tree_budget_and_chain() {
         let ids: Vec<_> = (1..=240).map(f32::from_bits).collect();
         let edges = [0.; 15 * 256];
         for n in 2..=16 {
-            let t = Tree::build(0, n, &edges, &ids, 1., false).unwrap();
+            let edges = &edges[..(n - 1) * 256];
+            let ids = &ids[..(n - 1) * 16];
+            let t = Tree::build(0, n, edges, ids, 1., false).unwrap();
             assert_eq!(t.child(0, n as u32), None);
             assert_eq!(t.child(0, n as u32 - 1), Some(n - 1));
-            let chain = Tree::build(0, n, &edges, &ids, 1., true).unwrap();
+            let chain = Tree::build(0, n, edges, ids, 1., true).unwrap();
             assert_eq!(chain.depth(n - 1), n - 1);
             assert_eq!(chain.path(n - 1), chain.depths);
         }

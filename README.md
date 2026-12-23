@@ -73,14 +73,14 @@ python3 scripts/check.py http://127.0.0.1:8080 --prefix-cache --suite
 
 | Prompt | Input tokens | Output tokens | Target-only | Chain | Tree (`--draft`) | Speedup |
 |---|---:|---:|---:|---:|---:|---:|
-| Python binary search (limit 96) | 29 | 96 | 56.64 | 374.33 | 419.01 | 7.40× |
-| Rust thread pool | 36 | 256 | 56.16 | 185.52 | 221.27 | 3.94× |
-| Introduce Beijing (Chinese) | 27 | 96 | 56.70 | 52.55 | 64.49 | 1.14× |
-| Short essay on reading (Chinese) | 30 | 192 | 56.45 | 47.21 | 59.06 | 1.05× |
-| Short essay on reading (English) | 31 | 192 | 56.46 | 80.91 | 106.21 | 1.88× |
-| **First five combined** | — | 832 | **56.41** | **84.02** | **104.89** | **1.86×** |
-| Python binary search (limit 256, EOS) | 29 | 141 | 56.14 | 412.08 | 447.15 | 7.96× |
-| Padded prompt + Python binary search | 2,079 | 96 | 53.61 | 218.20 | 251.71 | 4.70× |
+| Python binary search (limit 96) | 29 | 96 | 56.64 | 374.33 | 421.58 | 7.44× |
+| Rust thread pool | 36 | 256 | 56.16 | 185.52 | 223.22 | 3.97× |
+| Introduce Beijing (Chinese) | 27 | 96 | 56.70 | 52.55 | 66.14 | 1.17× |
+| Short essay on reading (Chinese) | 30 | 192 | 56.45 | 47.21 | 60.09 | 1.06× |
+| Short essay on reading (English) | 31 | 192 | 56.46 | 80.91 | 107.05 | 1.90× |
+| **First five combined** | — | 832 | **56.41** | **84.02** | **106.48** | **1.89×** |
+| Python binary search (limit 256, EOS) | 29 | 141 | 56.14 | 412.08 | 451.26 | 8.04× |
+| Padded prompt + Python binary search | 2,079 | 96 | 53.61 | 218.20 | 252.94 | 4.72× |
 
 ### End-to-End Latency
 

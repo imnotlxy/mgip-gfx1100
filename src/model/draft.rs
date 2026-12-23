@@ -38,6 +38,7 @@ pub(super) struct Draft {
     pub tap: Kernel,
     dense: Kernel,
     conv: Kernel,
+    conv_quant: Kernel,
     kv: Kernel,
     attention: Kernel,
     gqa: Kernel,
@@ -46,7 +47,6 @@ pub(super) struct Draft {
     lattice: Kernel,
     pub commit: Kernel,
     delta: u64,
-    edges: u64,
     top_buf: [u64; 4],
 }
 
@@ -95,6 +95,7 @@ impl Draft {
             tap: Kernel::get(c"tap.kd"),
             dense: Kernel::get(c"dense.kd"),
             conv: Kernel::get(c"conv.kd"),
+            conv_quant: Kernel::get(c"conv_quant.kd"),
             kv: Kernel::get(c"draft_kv.kd"),
             attention: Kernel::get(c"draft_attention.kd"),
             gqa: Kernel::get(c"draft_gqa.kd"),
@@ -103,7 +104,6 @@ impl Draft {
             lattice: Kernel::get(c"lattice.kd"),
             commit: Kernel::get(c"commit_path.kd"),
             delta: alloc(16 * 1664 * 4),
-            edges: alloc(15 * 256 * 4),
             top_buf: std::array::from_fn(|_| alloc(15 * 395 * 16 * 4)),
         })
     }
@@ -113,7 +113,7 @@ impl Draft {
         let [_, x, tmp, q, k, v, ..] = m.buf;
         self.fc.apply(op, self.features, tmp, count);
         op.norm.run(16 * count, &[tmp, self.feature_norm, x, 3]);
-        op.quant_at(x, D, count, 0, false);
+        op.draft_quant(x, (D / 256) as u64, count);
         for l in &self.layers {
             l.k.apply_packed(op, k, count);
             l.v.apply_packed(op, v, count);
@@ -134,7 +134,7 @@ impl Draft {
         m: &Model,
         anchor: u32,
         pos: usize,
-        width: usize,
+        budget: usize,
         broad: bool,
     ) -> Result<Tree> {
         let op = &m.ops;
@@ -144,12 +144,17 @@ impl Draft {
         let prepare = |f: &Filter| {
             op.norm.run(256, &[hidden, f.norm, tmp, 3]);
             self.project(op, f.projection, tmp, 1664);
-            self.conv.run(3328, &[tmp, self.delta, f.base, x, 0]);
+            self.conv_quant.run_lds(
+                16,
+                26,
+                128,
+                &[tmp, self.delta, f.base, op.packed, op.sums, op.scale],
+            );
         };
 
         for l in &self.layers {
             prepare(&l.attn);
-            l.q.apply(op, x, q, 16);
+            l.q.apply_packed(op, q, 16);
             l.k.apply_packed(op, k, 16);
             l.v.apply_packed(op, v, 16);
             self.kv.run(
@@ -181,10 +186,11 @@ impl Draft {
                 .run(3328, &[tmp, self.delta, l.attn.base, hidden, 1]);
 
             prepare(&l.mlp);
-            l.gate.apply(op, x, gate, 16);
+            l.gate.apply_packed(op, gate, 16);
             l.up.apply_packed(op, up, 16);
-            op.swiglu.run(F as u32 / 2, &[gate, up]);
-            l.down.apply(op, gate, tmp, 16);
+            op.swiglu_quant
+                .run_lds(16, 26, 128, &[gate, up, op.packed, op.sums, op.scale, 0]);
+            l.down.apply_packed(op, tmp, 16);
             self.conv
                 .run(3328, &[tmp, self.delta, l.mlp.base, hidden, 1]);
         }
@@ -194,39 +200,42 @@ impl Draft {
         self.project(op, self.proj, x, 256);
 
         let [a, b, c, d] = self.top_buf;
+        let slots = (budget - 1) as u32;
         self.top.run(
-            15 * 395,
+            slots * 395,
             &[up + (VOCAB * 4) as u64, 0, a, b, VOCAB as u64, 395],
         );
-        self.top.run(15 * 13, &[a, b, c, d, 395 * 16, 13]);
-        self.top.run(15, &[c, d, a, b, 13 * 16, 1]);
+        self.top.run(slots * 13, &[a, b, c, d, 395 * 16, 13]);
+        self.top.run(slots, &[c, d, a, b, 13 * 16, 1]);
+        // The last top-16 pass leaves room after its token IDs for the lattice.
+        // Read both arrays back in one transfer.
+        let edges = b + u64::from(slots) * 16 * 4;
         self.lattice.run(
-            15 * 256,
-            &[
-                a,
-                b,
-                self.delta,
-                self.prev,
-                self.next,
-                self.edges,
-                anchor as u64,
-            ],
+            slots * 256,
+            &[a, b, self.delta, self.prev, self.next, edges, anchor as u64],
         );
         gpu::flush();
-        let mut edges = [0.; 15 * 256];
-        let mut ids = [0.; 15 * 16];
-        gpu::read(self.edges, &mut edges[..(width - 1) * 256]);
-        gpu::read(b, &mut ids[..(width - 1) * 16]);
-        // Keep the linear layout when a block straddles two attention implementations.
-        let chain = pos < 8 || (pos < 256 && pos + width > 256);
+        let mut data = [0.; 15 * (16 + 256)];
+        let data = &mut data[..slots as usize * (16 + 256)];
+        gpu::read(b, data);
+        let (ids, edges) = data.split_at(slots as usize * 16);
+        // Extra rows can verify siblings, but may not cross the attention kernel
+        // boundary or run past the allocated KV slots.
+        let chain = pos < 8 || (pos < 256 && pos + budget > 256);
+        let width = if chain {
+            budget
+        } else {
+            let end = if pos < 256 { m.limit.min(256) } else { m.limit };
+            (end - pos).min(16)
+        };
         // Flatten only the proposal distribution when short paths dominate. This
         // never changes the target sampler's temperature or the verification budget.
         let mut tree = Tree::build(
             anchor,
             width,
-            &edges,
-            &ids,
-            if broad { 1.5 } else { 1.0 },
+            edges,
+            ids,
+            if broad { 1.75 } else { 1.0 },
             chain,
         )?;
         tree.upload(c);

@@ -44,7 +44,7 @@ fn fused_quant() {
     let tmp = alloc(16 * 19968 * 4);
     let weights = buffer(&[0.; 3328]);
     let parts = random(16 * 32 * 9 * 132);
-    let dst = || [alloc(16 * 19968), alloc(16 * 78 * 4), alloc(64)];
+    let dst = || [alloc(16 * 33280), alloc(16 * 130 * 4), alloc(64)];
     let [a, b, d] = dst();
     let reference = dst();
 
@@ -72,6 +72,22 @@ fn fused_quant() {
     };
 
     let projections = random(4 * 16 * 6656);
+    let features = random(16 * 33280);
+    for groups in [16, 26, 130] {
+        Kernel::get(c"draft_quant.kd").run_lds(
+            16,
+            if groups == 16 { 16 } else { 26 },
+            128,
+            &[features, a, b, d, groups],
+        );
+        compare(groups as usize, features);
+    }
+    let coeff = random(16 * 1664);
+    let base = buffer(&vec![f32::from_bits(0x3f803f80); 2 * 6656]);
+    Kernel::get(c"conv_quant.kd").run_lds(16, 26, 128, &[x, coeff, base, a, b, d]);
+    Kernel::get(c"conv.kd").run(3328, &[x, coeff, base, tmp, 0]);
+    compare(26, tmp);
+
     let reference_hidden = alloc(16 * 6656 * 4);
     copy(reference_hidden, y, 16 * 6656 * 4);
     Kernel::get(c"combine.kd").run(16 * 6656 / 32, &[projections, tmp, 6656, 4]);

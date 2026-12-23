@@ -153,6 +153,79 @@ pub unsafe extern "gpu-kernel" fn residual_quant(
     store(h, d, a, sums, id / 32, single);
 }
 
+/// DFlash projections use tiled INT8 even for single-row prefill tails.
+/// The feature projection spans five hidden states, one per pass.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn draft_quant(
+    x: *const f32,
+    a: *mut U2,
+    sums: *mut f32,
+    scale: *mut f32,
+    groups: usize,
+) {
+    let id = tid() as usize;
+    let waves = if groups == 16 { 16 } else { 26 };
+    let passes = if groups == 130 { 5 } else { 1 };
+    let mut peak = 0f32;
+    let mut rows = [[0.; 8]; 5];
+    for b in 0..passes {
+        let base = group() * groups * 256 + b * waves * 256 + id * 8;
+        let input = *x.add(base).cast::<F8>();
+        unroll!(8, j, {
+            peak = peak.max(input[j].abs());
+            rows[b][j] = input[j];
+        });
+    }
+    let peak = if waves == 16 {
+        across::<true, 16>(peak, 0)
+    } else {
+        across::<true, 26>(peak, 0)
+    };
+    let d = (peak / 127.).max(5.9604645e-8) as f16 as f32;
+    if id == 0 {
+        *scale.add(group()) = d;
+    }
+    for b in 0..passes {
+        store(rows[b], d, a, sums, b * waves + id / 32, 0);
+    }
+}
+
+/// Input-side DFlash filter and per-token INT8 quantization in a single pass.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn conv_quant(
+    x: *const f32,
+    delta: *const f32,
+    base: *const u16,
+    a: *mut U2,
+    sums: *mut f32,
+    scale: *mut f32,
+) {
+    let id = tid() as usize;
+    let c = id * 8;
+    let b = group();
+    let i = b * 6656 + c;
+    let delta = delta.add(b * 1664 + c / 16);
+    let mut peak = 0f32;
+    let mut y = [0.; 8];
+    unroll!(8, j, {
+        let mut v = *x.add(i + j) * (*delta + bf(*base.add(c + j)));
+        if b != 0 {
+            v = fma(
+                *x.add(i - 6656 + j),
+                *delta.add(416) + bf(*base.add(6656 + c + j)),
+                v,
+            );
+        }
+        peak = peak.max(v.abs());
+        y[j] = v;
+    });
+    let d = (across::<true, 26>(peak, 0) / 127.).max(5.9604645e-8) as f16 as f32;
+    if id == 0 {
+        *scale.add(b) = d;
+    }
+    store(y, d, a, sums, id / 32, 0);
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn swiglu_quant(
     gate: *const f32,
