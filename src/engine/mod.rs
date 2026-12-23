@@ -1,4 +1,4 @@
-//! Autoregressive and fixed-width speculative decoding loop.
+//! Autoregressive and tree-based speculative decoding loop.
 
 mod sampling;
 
@@ -167,25 +167,31 @@ pub fn generate(
         let before = count;
         let width = (input.max - count).min(cap);
         let verifying = width > 1;
-        let (candidates, verified) = model.decode(next, pos, width)?;
-        let candidates = &candidates[..width];
+        // Spend more nodes on siblings below four tokens per round; never exit speculation.
+        let broad = advanced < draft_rounds * 4;
+        let (tree, verified) = model.decode(next, pos, width, broad)?;
         steps += 1;
 
-        // Emit the target's correction (or bonus token), stopping at the first mismatch.
-        for (j, v) in verified.into_iter().enumerate() {
-            next = sampler.pick(v, |dst| model.logits(j, dst))?;
-            next = headers.constrain(next, |dst| model.logits(j, dst));
+        // Only the target selects tokens. A matching child has already been verified.
+        let mut row = 0;
+        loop {
+            next = sampler.pick(verified[row], |dst| model.logits(row, dst))?;
+            next = headers.constrain(next, |dst| model.logits(row, dst));
             stopped = output(next, count)?;
             if stopped {
                 break;
             }
             count += 1;
-            if candidates.get(j + 1) != Some(&next) {
+            let Some(child) = tree.child(row, next) else {
                 break;
-            }
+            };
+            row = child;
         }
 
         if verifying {
+            if !stopped && count < input.max {
+                model.commit(&tree, row, pos);
+            }
             draft_rounds += 1;
             advanced += count - before;
         }

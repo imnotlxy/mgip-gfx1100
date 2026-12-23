@@ -1,7 +1,9 @@
 //! Muse Glimmer 1.5 30B INT4 language model, KV cache management, and forward pass.
 
 mod draft;
+mod tree;
 pub mod vision;
+use tree::Tree;
 
 use crate::{
     gpu::{self, Kernel, Weights, alloc},
@@ -56,67 +58,44 @@ impl Linear {
     }
 
     fn target(&self, op: &Ops, out: u64, count: u32) {
-        self.project(op, false, out, count)
+        // Keep WMMA and single-token dot-product reductions in identical split order.
+        let splits = if self.n == 6656 { 4 } else { 1 };
+        let kernel = if count == 1 { op.gemv } else { op.matrix_i8 };
+        self.project(op, kernel, splits, out, count)
     }
 
     fn apply(&self, op: &Ops, x: u64, out: u64, count: u32) {
-        op.pack
-            .run(self.groups as u32 * 8, &[x, op.packed, self.groups]);
+        // Draft projections always use the tiled INT8 layout, even for a one-token tail.
+        op.quant_at(x, self.groups as usize * 256, count, 0, false);
         self.apply_packed(op, out, count)
     }
 
     fn apply_packed(&self, op: &Ops, out: u64, count: u32) {
-        self.project(op, true, out, count)
-    }
-
-    fn project(&self, op: &Ops, half: bool, out: u64, count: u32) {
         let splits = if self.n > 20000 {
             1
         } else {
             (65536 / self.n).clamp(1, self.groups as u32)
         };
-        // Keep WMMA and single-token dot-product reductions in identical split order.
-        let splits = if half {
-            splits
-        } else if self.n == 6656 {
-            4
-        } else {
-            1
-        };
-        let dst = if splits == 1 { out } else { op.parts };
+        self.project(op, op.matrix_i8, splits, out, count)
+    }
 
-        if half {
-            op.matrix.run(
-                self.n / 16 * splits,
-                &[
-                    self.w,
-                    self.s,
-                    self.z,
-                    op.packed,
-                    dst,
-                    self.groups,
-                    self.n as u64,
-                    splits as u64,
-                ],
-            );
-        } else {
-            let kernel = if count == 1 { op.gemv } else { op.matrix_i8 };
-            kernel.run(
-                self.n / 16 * splits,
-                &[
-                    self.w,
-                    self.s,
-                    self.z,
-                    op.packed,
-                    op.sums,
-                    op.scale,
-                    dst,
-                    self.groups,
-                    self.n as u64,
-                    splits as u64,
-                ],
-            );
-        }
+    fn project(&self, op: &Ops, kernel: Kernel, splits: u32, out: u64, count: u32) {
+        let dst = if splits == 1 { out } else { op.parts };
+        kernel.run(
+            self.n / 16 * splits,
+            &[
+                self.w,
+                self.s,
+                self.z,
+                op.packed,
+                op.sums,
+                op.scale,
+                dst,
+                self.groups,
+                self.n as u64,
+                splits as u64,
+            ],
+        );
 
         // Skip combine when the caller hands `op.parts` directly to `residual_quant`.
         if splits > 1 && out != op.parts {
@@ -164,10 +143,8 @@ struct Ops {
     scale: u64,
     sums: u64,
     counter: u64,
-    pack: Kernel,
     packed: u64,
     parts: u64,
-    matrix: Kernel,
     combine: Kernel,
     argmax: Kernel,
     scores: u64,
@@ -179,6 +156,7 @@ struct Ops {
     swiglu: Kernel,
     qgkv_batch: Kernel,
     gqa: Kernel,
+    tree_gqa: Kernel,
     attention: Kernel,
     attention_var: Kernel,
     attention_merge_quant: Kernel,
@@ -210,7 +188,9 @@ impl Ops {
 
     /// Select the attention reduction tree by each query's absolute position so
     /// speculative verification matches single-token decoding bit-for-bit.
-    fn attend(&self, l: &Layer, q: u64, g: u64, pos: usize, count: u32) {
+    fn attend(&self, l: &Layer, q: u64, g: u64, pos: usize, count: u32, tree: Option<&Tree>) {
+        let depths = tree.map_or(tree::LINEAR, |t| t.depths);
+        let paths = tree.map_or(0, Tree::device_paths);
         if count > 1 && pos >= 8 && pos + count as usize <= 256 {
             let max_splits = (pos + count as usize).div_ceil(8) as u32;
             self.attention_var.run(
@@ -222,6 +202,8 @@ impl Ops {
                     l.full,
                     self.partial_kv,
                     max_splits as u64,
+                    depths,
+                    paths,
                 ],
             );
             self.merge_quant_var.run_lds(
@@ -236,6 +218,7 @@ impl Ops {
                     self.packed,
                     self.sums,
                     self.scale,
+                    depths,
                 ],
             );
             return;
@@ -243,7 +226,7 @@ impl Ops {
 
         let mut offset = 0u32;
         while offset < count {
-            let start = (pos + offset as usize) as u32;
+            let start = (pos + tree.map_or(offset as usize, |t| t.depth(offset as usize))) as u32;
             let length = if l.full != 0 {
                 start + 1
             } else {
@@ -251,7 +234,18 @@ impl Ops {
             };
             let width = if length <= 256 { 8 } else { 32 };
             let splits = length.div_ceil(width).min(256);
-            let rows = if splits == 256 || (l.full == 0 && length == 2048) {
+            let rows = if let Some(t) = tree {
+                let mut rows = 1;
+                while offset + rows < count {
+                    let len = (pos + t.depth((offset + rows) as usize) + 1) as u32;
+                    let len = if l.full != 0 { len } else { len.min(2048) };
+                    if len.div_ceil(32).min(256) != splits {
+                        break;
+                    }
+                    rows += 1;
+                }
+                rows
+            } else if splits == 256 || (l.full == 0 && length == 2048) {
                 count - offset
             } else {
                 (count - offset).min(splits * width - length + 1)
@@ -283,7 +277,21 @@ impl Ops {
                 continue;
             }
 
-            if length > 256 {
+            if tree.is_some() {
+                self.tree_gqa.run(
+                    2 * rows * splits,
+                    &[
+                        q,
+                        l.cache,
+                        self.partial_kv,
+                        pos as u64,
+                        l.full,
+                        splits as u64,
+                        depths >> (4 * offset),
+                        paths + row * 8,
+                    ],
+                );
+            } else if length > 256 {
                 self.gqa.run(
                     2 * rows * splits,
                     &[
@@ -419,11 +427,11 @@ impl Model {
         }
         eprintln!("KV budget {budget} MiB, capacity {limit} tokens");
 
+        // The draft feature projection concatenates five hidden states (130 groups).
+        let max_k = if draft_dir.is_some() { 5 * D } else { F };
         let ops = Ops {
-            pack: Kernel::get(c"pack_a.kd"),
-            packed: alloc(16 * 5 * D * 2),
+            packed: alloc(16 * max_k),
             parts: alloc(65536 * 16 * 4),
-            matrix: Kernel::get(c"matrix.kd"),
             combine: Kernel::get(c"combine.kd"),
             argmax: Kernel::get(c"argmax_tiles.kd"),
             scores: alloc(128 * 16 * 4),
@@ -442,7 +450,7 @@ impl Model {
             amax: Kernel::get(c"activation_scale.kd"),
             matrix_i8: Kernel::get(c"matrix_i8.kd"),
             scale: alloc(16 * 4),
-            sums: alloc(16 * 78 * 4),
+            sums: alloc(16 * (max_k / 256) * 4),
             counter: {
                 let p = alloc(64);
                 gpu::upload(p, &[0f32; 16]);
@@ -453,6 +461,7 @@ impl Model {
             swiglu: Kernel::get(c"swiglu.kd"),
             qgkv_batch: Kernel::get(c"qgkv_batch.kd"),
             gqa: Kernel::get(c"gqa.kd"),
+            tree_gqa: Kernel::get(c"tree_gqa.kd"),
             attention: Kernel::get(c"attention.kd"),
             attention_var: Kernel::get(c"attention_var.kd"),
             attention_merge_quant: Kernel::get(c"attention_merge_quant.kd"),
@@ -553,34 +562,51 @@ impl Model {
         anchor: u32,
         pos: usize,
         count: usize,
-    ) -> Result<([u32; 16], Vec<u32>)> {
+        broad: bool,
+    ) -> Result<(Tree, Vec<u32>)> {
         ensure!(
             (1..=16).contains(&count) && pos + count <= self.limit && (anchor as usize) < VOCAB,
             "invalid decode block"
         );
-        let device = if count > 1 {
-            Some(
-                self.draft
-                    .as_ref()
-                    .expect("draft required")
-                    .propose(self, anchor, pos),
-            )
+        let tree = if count > 1 {
+            self.draft
+                .as_ref()
+                .expect("draft required")
+                .propose(self, anchor, pos, count, broad)?
         } else {
-            None
+            Tree::root(anchor)
         };
+        let verified = self.forward(
+            &tree.tokens[..count],
+            pos,
+            true,
+            count > 1,
+            (count > 1).then_some(&tree),
+        )?;
+        Ok((tree, verified))
+    }
 
-        let mut tokens = [anchor; 16];
-        let verified = self.forward(&tokens[..count], pos, true, device.is_some(), device)?;
-        if let Some(ptr) = device {
-            let mut ids = [0f32; 15];
-            gpu::read(ptr, &mut ids[..count - 1]);
-            tokens[1..].copy_from_slice(&ids.map(f32::to_bits));
-            ensure!(
-                tokens[1..count].iter().all(|&t| (t as usize) < VOCAB),
-                "invalid draft token"
-            );
+    /// A path already occupying rows 0..=depth needs no compaction. Otherwise
+    /// move just its ancestors and leaf, including the corresponding draft KV.
+    pub fn commit(&self, tree: &Tree, row: usize, pos: usize) {
+        let depth = tree.depth(row);
+        if depth == row {
+            return;
         }
-        Ok((tokens, verified))
+        let local = self.layers[0].cache;
+        self.draft.as_ref().unwrap().commit.run(
+            (39u32 * 64 + 5 * 256 + 13 * 20).div_ceil(32),
+            &[
+                local,
+                self.layers[3].cache,
+                local + LOCAL_BYTES as u64,
+                self.limit as u64,
+                pos as u64,
+                tree.path(row),
+                depth as u64,
+            ],
+        );
+        gpu::flush();
     }
 
     pub fn block(&mut self, tokens: &[u32], pos: usize, predict: bool) -> Result<Vec<u32>> {
@@ -593,7 +619,7 @@ impl Model {
         pos: usize,
         predict: bool,
         track_draft: bool,
-        candidates: Option<u64>,
+        candidates: Option<&Tree>,
     ) -> Result<Vec<u32>> {
         let count = tokens.len() as u32;
         ensure!(
@@ -607,8 +633,11 @@ impl Model {
         let e = &self.embedding;
         let op = &self.ops;
 
-        if let Some(ptr) = candidates {
-            e.embed(op, tokens[0], tmp, count, ptr);
+        // Topological ordering makes depth == last row possible only for a chain.
+        let tree = candidates.filter(|t| t.depth(tokens.len() - 1) != tokens.len() - 1);
+        let depths = tree.map_or(tree::LINEAR, |t| t.depths);
+        if let Some(t) = candidates {
+            e.embed(op, tokens[0], tmp, count, t.device);
         } else {
             for (i, &t) in tokens.iter().enumerate() {
                 let dst = tmp + (i * D * 4) as u64;
@@ -654,11 +683,13 @@ impl Model {
                         l.v.s, l.v.z, op.packed, op.sums, op.scale, op.parts,
                     ],
                 );
-                op.prepare_qgkv
-                    .run(162 * count, &[q, g, op.parts, l.cache, pos as u64, l.full]);
+                op.prepare_qgkv.run(
+                    162 * count,
+                    &[q, g, op.parts, l.cache, pos as u64, l.full, depths],
+                );
             }
 
-            op.attend(l, q, g, pos, count);
+            op.attend(l, q, g, pos, count, tree);
 
             if count == 1 {
                 op.mv_residual.run_lds(
@@ -755,7 +786,7 @@ impl Model {
         }
 
         if track_draft && let Some(d) = &self.draft {
-            d.context(self, pos, count);
+            d.context(self, pos, count, depths);
         }
         if predict {
             op.norm.run(16 * count, &[hidden, self.final_norm, x, 3]);

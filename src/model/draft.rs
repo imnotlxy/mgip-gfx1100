@@ -44,7 +44,7 @@ pub(super) struct Draft {
     merge: Kernel,
     top: Kernel,
     lattice: Kernel,
-    follow: Kernel,
+    pub commit: Kernel,
     delta: u64,
     edges: u64,
     top_buf: [u64; 4],
@@ -101,26 +101,25 @@ impl Draft {
             merge: Kernel::get(c"draft_merge.kd"),
             top: Kernel::get(c"top16.kd"),
             lattice: Kernel::get(c"lattice.kd"),
-            follow: Kernel::get(c"follow.kd"),
+            commit: Kernel::get(c"commit_path.kd"),
             delta: alloc(16 * 1664 * 4),
             edges: alloc(15 * 256 * 4),
             top_buf: std::array::from_fn(|_| alloc(15 * 395 * 16 * 4)),
         })
     }
 
-    pub fn context(&self, m: &Model, pos: usize, count: u32) {
+    pub fn context(&self, m: &Model, pos: usize, count: u32, depths: u64) {
         let op = &m.ops;
         let [_, x, tmp, q, k, v, ..] = m.buf;
         self.fc.apply(op, self.features, tmp, count);
         op.norm.run(16 * count, &[tmp, self.feature_norm, x, 3]);
-        op.pack
-            .run((D / 32) as u32, &[x, op.packed, (D / 256) as u64]);
+        op.quant_at(x, D, count, 0, false);
         for l in &self.layers {
             l.k.apply_packed(op, k, count);
             l.v.apply_packed(op, v, count);
             self.kv.run(
                 8 * count,
-                &[q, k, v, l.cache, l.q_norm, l.k_norm, pos as u64, 0],
+                &[q, k, v, l.cache, l.q_norm, l.k_norm, pos as u64, 0, depths],
             );
         }
     }
@@ -130,9 +129,14 @@ impl Draft {
         op.combine.run(n / 2, &[op.parts, self.delta, n as u64, 16]);
     }
 
-    /// Enqueue the draft proposal and return the device pointer to 15 candidate token IDs
-    /// so target verification can consume them in the same AQL submission.
-    pub fn propose(&self, m: &Model, anchor: u32, pos: usize) -> u64 {
+    pub fn propose(
+        &self,
+        m: &Model,
+        anchor: u32,
+        pos: usize,
+        width: usize,
+        broad: bool,
+    ) -> Result<Tree> {
         let op = &m.ops;
         let [hidden, x, tmp, q, k, v, g, gate, up] = m.buf;
         m.embedding.embed(op, anchor, hidden, 16, 0);
@@ -148,8 +152,20 @@ impl Draft {
             l.q.apply(op, x, q, 16);
             l.k.apply_packed(op, k, 16);
             l.v.apply_packed(op, v, 16);
-            self.kv
-                .run(640, &[q, k, v, l.cache, l.q_norm, l.k_norm, pos as u64, 1]);
+            self.kv.run(
+                640,
+                &[
+                    q,
+                    k,
+                    v,
+                    l.cache,
+                    l.q_norm,
+                    l.k_norm,
+                    pos as u64,
+                    1,
+                    tree::LINEAR,
+                ],
+            );
             if pos < 64 {
                 self.attention.run(512, &[q, l.cache, g, pos as u64]);
             } else {
@@ -196,8 +212,24 @@ impl Draft {
                 anchor as u64,
             ],
         );
-        // Reuse buffer `c` for output token IDs once the top-16 passes finish.
-        self.follow.run(1, &[self.edges, b, c]);
-        c
+        gpu::flush();
+        let mut edges = [0.; 15 * 256];
+        let mut ids = [0.; 15 * 16];
+        gpu::read(self.edges, &mut edges[..(width - 1) * 256]);
+        gpu::read(b, &mut ids[..(width - 1) * 16]);
+        // Keep the linear layout when a block straddles two attention implementations.
+        let chain = pos < 8 || (pos < 256 && pos + width > 256);
+        // Flatten only the proposal distribution when short paths dominate. This
+        // never changes the target sampler's temperature or the verification budget.
+        let mut tree = Tree::build(
+            anchor,
+            width,
+            &edges,
+            &ids,
+            if broad { 1.5 } else { 1.0 },
+            chain,
+        )?;
+        tree.upload(c);
+        Ok(tree)
     }
 }

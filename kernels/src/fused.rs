@@ -246,11 +246,13 @@ pub unsafe extern "gpu-kernel" fn merge_quant_var(
     a: *mut U2,
     sums: *mut f32,
     scale: *mut f32,
+    depths: u64,
 ) {
     let id = tid() as usize;
     let row = group() * 32 + id / 16;
     let base = id % 16 * 8;
-    let splits = (pos + group() + 1).div_ceil(8);
+    let depth = ((depths >> (4 * group())) & 15) as usize;
+    let splits = (pos + depth + 1).div_ceil(8);
     let mut acc = [0.; 8];
     let mut m = -1e30f32;
     let mut total = 0.;

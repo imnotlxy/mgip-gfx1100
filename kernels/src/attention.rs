@@ -123,7 +123,7 @@ pub unsafe extern "gpu-kernel" fn prepare(
     pos: usize,
     full: usize,
 ) {
-    prepare_inner::<false>(q, k, v, cache, pos, full);
+    prepare_inner::<false>(q, k, v, cache, pos, full, pos);
 }
 
 #[inline(always)]
@@ -242,6 +242,7 @@ pub unsafe extern "gpu-kernel" fn prepare_qgkv(
     cache: *mut u8,
     pos: usize,
     full: usize,
+    depths: u64,
 ) {
     let b = group() / 162;
     let parts = parts.add(b * 4 * 8704);
@@ -257,6 +258,7 @@ pub unsafe extern "gpu-kernel" fn prepare_qgkv(
         cache,
         pos + b,
         full,
+        pos + ((depths >> (4 * b)) & 15) as usize,
     );
 }
 
@@ -268,6 +270,7 @@ unsafe fn prepare_inner<const SPLIT: bool>(
     cache: *mut u8,
     pos: usize,
     full: usize,
+    rope_pos: usize,
 ) {
     let (b, r) = if SPLIT {
         (0, group() % 162)
@@ -301,7 +304,7 @@ unsafe fn prepare_inner<const SPLIT: bool>(
         *x *= factor;
     }
     if full == 0 {
-        rotate(&mut vals, pos);
+        rotate(&mut vals, rope_pos + b);
     }
 
     unroll!(4, j, {
@@ -409,6 +412,16 @@ pub unsafe extern "gpu-kernel" fn attention(
     }
 }
 
+/// Map a logical position to the query's ancestor. Prefix KV is already contiguous.
+#[inline(always)]
+fn tree_slot(t: usize, base: usize, path: u64) -> usize {
+    if t < base {
+        t
+    } else {
+        base + ((path >> ((t - base) * 4)) & 15) as usize
+    }
+}
+
 /// Evaluate up to 8 keys per split with all K/V loads hoisted before the softmax reductions.
 #[inline(always)]
 unsafe fn short_l<const FULL: bool>(
@@ -419,11 +432,13 @@ unsafe fn short_l<const FULL: bool>(
     start: usize,
     end: usize,
     l: usize,
+    base: usize,
+    path: u64,
 ) {
     let mut scores = [0.; 8];
     let mut values = [[0.; 4]; 8];
     unroll!(8, u, {
-        let t = (start + u).min(end - 1);
+        let t = tree_slot((start + u).min(end - 1), base, path);
         let mut dot = 0.;
         unroll!(4, j, {
             let i = head * 128 + l + j * 32;
@@ -475,7 +490,7 @@ unsafe fn short<const FULL: bool>(
     start: usize,
     end: usize,
 ) {
-    short_l::<FULL>(q, cache, out, head, start, end, lane());
+    short_l::<FULL>(q, cache, out, head, start, end, lane(), usize::MAX, 0);
 }
 
 #[unsafe(no_mangle)]
@@ -486,11 +501,13 @@ pub unsafe extern "gpu-kernel" fn attention_var(
     full: usize,
     parts: *mut f32,
     max_splits: usize,
+    depths: u64,
+    paths: *const u64,
 ) {
     assume(max_splits > 0);
     let row = group() / max_splits;
     let part = group() % max_splits;
-    let row_pos = pos + row / 32;
+    let row_pos = pos + ((depths >> (4 * (row / 32))) & 15) as usize;
     let row_splits = (row_pos + 1).div_ceil(8);
     if part >= row_splits {
         return;
@@ -498,10 +515,35 @@ pub unsafe extern "gpu-kernel" fn attention_var(
     let head = row % 32 / 16;
     let (start, end) = span(row_pos, full != 0, part, row_splits);
     let out = parts.add((row * max_splits + part) * 132);
-    if full != 0 {
-        short::<true>(q.add(row * 128), cache, out, head, start, end);
+    let path = if paths.is_null() || end <= pos {
+        0xfedc_ba98_7654_3210
     } else {
-        short::<false>(q.add(row * 128), cache, out, head, start, end);
+        *paths.add(row / 32)
+    };
+    if full != 0 {
+        short_l::<true>(
+            q.add(row * 128),
+            cache,
+            out,
+            head,
+            start,
+            end,
+            lane(),
+            pos,
+            path,
+        );
+    } else {
+        short_l::<false>(
+            q.add(row * 128),
+            cache,
+            out,
+            head,
+            start,
+            end,
+            lane(),
+            pos,
+            path,
+        );
     }
 }
 
@@ -537,9 +579,29 @@ pub unsafe extern "gpu-kernel" fn attention_merge_quant(
     let (start, end) = span(pos, full != 0, part, splits);
     let out = parts.add((row * splits + part) * 132);
     if full != 0 {
-        short_l::<true>(q.add(row * 128), cache, out, head, start, end, l);
+        short_l::<true>(
+            q.add(row * 128),
+            cache,
+            out,
+            head,
+            start,
+            end,
+            l,
+            usize::MAX,
+            0,
+        );
     } else {
-        short_l::<false>(q.add(row * 128), cache, out, head, start, end, l);
+        short_l::<false>(
+            q.add(row * 128),
+            cache,
+            out,
+            head,
+            start,
+            end,
+            l,
+            usize::MAX,
+            0,
+        );
     }
 
     s_barrier();
@@ -668,10 +730,34 @@ pub unsafe extern "gpu-kernel" fn gqa(
     full: usize,
     splits: usize,
 ) {
+    assume(splits > 0);
+    let pos = pos + group() / splits / 2;
     if full != 0 {
-        gqa_body::<true, false>(q, cache, parts, pos, splits)
+        gqa_body::<true, false>(q, cache, parts, pos, splits, usize::MAX, 0)
     } else {
-        gqa_body::<false, false>(q, cache, parts, pos, splits)
+        gqa_body::<false, false>(q, cache, parts, pos, splits, usize::MAX, 0)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn tree_gqa(
+    q: *const f32,
+    cache: *const u8,
+    parts: *mut f32,
+    base: usize,
+    full: usize,
+    splits: usize,
+    depths: u64,
+    paths: *const u64,
+) {
+    assume(splits > 0);
+    let row = group() / splits / 2;
+    let pos = base + ((depths >> (4 * row)) & 15) as usize;
+    let path = *paths.add(row);
+    if full != 0 {
+        gqa_body::<true, false>(q, cache, parts, pos, splits, base, path)
+    } else {
+        gqa_body::<false, false>(q, cache, parts, pos, splits, base, path)
     }
 }
 
@@ -683,7 +769,7 @@ pub unsafe extern "gpu-kernel" fn draft_gqa(
     start: usize,
     splits: usize,
 ) {
-    gqa_body::<false, true>(q, cache, parts, start, splits);
+    gqa_body::<false, true>(q, cache, parts, start, splits, usize::MAX, 0);
 }
 
 /// WMMA grouped-query attention: each wave evaluates 16 queries sharing one KV head,
@@ -695,6 +781,8 @@ unsafe fn gqa_body<const FULL: bool, const DRAFT: bool>(
     parts: *mut f32,
     pos: usize,
     splits: usize,
+    base: usize,
+    path: u64,
 ) {
     assume(splits > 0);
     let g = group() / splits;
@@ -706,7 +794,7 @@ unsafe fn gqa_body<const FULL: bool, const DRAFT: bool>(
         let len = pos + 16 - base;
         (base + len * part / splits, base + len * (part + 1) / splits)
     } else {
-        span(pos + g / 2, FULL, part, splits)
+        span(pos, FULL, part, splits)
     };
 
     let col = lane() % 16;
@@ -717,7 +805,7 @@ unsafe fn gqa_body<const FULL: bool, const DRAFT: bool>(
     let mut total = 0.;
 
     while t < end {
-        let kt = (t + col).min(end - 1);
+        let kt = tree_slot((t + col).min(end - 1), base, path);
         let mut scores = F8::splat(0.);
         for c in 0..4 {
             let (a0, a1) = if FULL {
@@ -772,7 +860,7 @@ unsafe fn gqa_body<const FULL: bool, const DRAFT: bool>(
             let mut lo = H16::splat(0.);
             let mut hi = H16::splat(0.);
             unroll!(16, j, {
-                let vt = (t + j).min(end - 1);
+                let vt = tree_slot((t + j).min(end - 1), base, path);
                 if FULL {
                     let p = cache.cast::<Block>().add(vt * 16 + 8 + head * 4 + c);
                     let bits = (*p).q[col];

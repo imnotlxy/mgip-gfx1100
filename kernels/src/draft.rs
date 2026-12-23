@@ -74,6 +74,7 @@ pub unsafe extern "gpu-kernel" fn draft_kv(
     kw: *const u16,
     start: usize,
     noise: usize,
+    depths: u64,
 ) {
     let heads = if noise != 0 { 40 } else { 8 };
     let (b, r) = (group() / heads, group() % heads);
@@ -102,7 +103,7 @@ pub unsafe extern "gpu-kernel" fn draft_kv(
     });
 
     let pos = start + b;
-    attention::rotate(&mut vals, pos);
+    attention::rotate(&mut vals, start + ((depths >> (4 * b)) & 15) as usize);
     unroll!(4, j, {
         if r >= 8 {
             *q.add(i + 32 * j) = vals[j];
@@ -112,6 +113,40 @@ pub unsafe extern "gpu-kernel" fn draft_kv(
             *a.add(1024) = *v.add(i + 32 * j) as f16;
         }
     });
+}
+
+/// Compact one accepted branch in place. One lane owns a 16-byte column for
+/// every row; increasing depth never overwrites a later source row.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn commit_path(
+    local: *mut I4,
+    global: *mut I4,
+    draft: *mut I4,
+    limit: usize,
+    pos: usize,
+    path: u64,
+    depth: usize,
+) {
+    let i = idx();
+    let (p, stride, ring) = if i < 39 * 64 {
+        (local.add(i / 64 * 2064 * 64 + i % 64), 64, true)
+    } else if i < 39 * 64 + 5 * 256 {
+        let j = i - 39 * 64;
+        (draft.add(j / 256 * 2064 * 256 + j % 256), 256, true)
+    } else {
+        let j = i - 39 * 64 - 5 * 256;
+        if j >= 13 * 20 {
+            return;
+        }
+        (global.add(j / 20 * limit * 20 + j % 20), 20, false)
+    };
+    for d in 1..=depth {
+        let src = ((path >> (4 * d)) & 15) as usize;
+        if src != d {
+            let offset = |r| if ring { (pos + r) % 2064 } else { pos + r };
+            *p.add(offset(d) * stride) = *p.add(offset(src) * stride);
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -235,24 +270,5 @@ pub unsafe extern "gpu-kernel" fn lattice(
     val = sum(val);
     if lane() == 0 {
         *edges.add(group()) = val + *scores.add(slot * 16 + to);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn follow(edges: *const f32, tokens: *const u32, out: *mut u32) {
-    if lane() != 0 {
-        return;
-    }
-    let mut from = 0;
-    for slot in 0..15 {
-        let p = edges.add(slot * 256 + from * 16);
-        let mut best = 0;
-        for j in 1..16 {
-            if *p.add(j) > *p.add(best) {
-                best = j;
-            }
-        }
-        *out.add(slot) = *tokens.add(slot * 16 + best);
-        from = best;
     }
 }

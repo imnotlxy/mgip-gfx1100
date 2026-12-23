@@ -2,7 +2,7 @@
 
 English | [中文](README.zh-CN.md)
 
-**Muse Glimmer Inference Program** — a pure-Rust single-stream inference program for **Muse Glimmer 1.5 30B (INT4)** on **AMD Radeon RX 7900 XTX (`gfx1100`)**, with fixed-width **DFlash-2** speculative decoding and native image/video vision support.
+**Muse Glimmer Inference Program** — a pure-Rust single-stream inference program for **Muse Glimmer 1.5 30B (INT4)** on **AMD Radeon RX 7900 XTX (`gfx1100`)**, with tree-based **DFlash-2** speculative decoding and native image/video vision support.
 
 Both the host runtime (direct ROCr/HSA AQL submission) and the `#![no_std]` `amdgcn` GPU kernels are written in Rust with no HIP or C++ wrapper.
 
@@ -35,7 +35,7 @@ Pass `--model <PATH>` for the main weights and optionally `--draft <PATH>` to en
 | Flag | Default | Description |
 |---|---|---|
 | `--model <PATH>` | **(required)** | Main model directory |
-| `--draft <PATH>` | **(disabled)** | Enable DFlash-2 for the whole request. Verify up to 16 positions per round, limited by the remaining output budget. Omit for target-only decoding. |
+| `--draft <PATH>` | **(disabled)** | Specify the draft model directory to enable DFlash-2 tree verification. |
 | `--kv-cache-mib <N>` | `1280` | VRAM budget (MiB) for KV caches and optional prefix snapshot |
 | `--prefix-cache` | `false` | Cache sliding-window state for repeated text prompt prefixes |
 | `--listen <ADDR>` | `127.0.0.1:8080` | Server bind address (set `MGIP_GFX1100_API_KEY` for Bearer auth) |
@@ -67,37 +67,36 @@ python3 scripts/check.py http://127.0.0.1:8080 --prefix-cache --suite
 
 ## Benchmarks
 
-**AMD Radeon RX 7900 XTX (`gfx1100`)**, Ubuntu 26.10, release build, `--kv-cache-mib 1280`, no prefix cache. Both modes use the INT4 target and greedy decoding (`temperature = 0`). `--draft` adds the official INT4 DFlash-2 assistant with a fixed 16-position block.
-
-Each value is the median of three sequential, non-streaming requests to a warmed-up local server. Decode throughput is `(output_tokens - 1) / decode_seconds`, excluding prefill and the first token. Speedup compares DFlash-2 with target-only decoding; below 1× means speculation was slower.
+**AMD Radeon RX 7900 XTX (`gfx1100`)**, Ubuntu 26.10, release build, `--kv-cache-mib 1280`, no prefix cache. All three modes use the INT4 target and greedy decoding (`temperature = 0`). For each prompt and mode, we report the median of three sequential, non-streaming requests to a warmed-up local server. Decode throughput is `(output_tokens - 1) / decode_seconds`, excluding prefill and the first token. Speedup is tree throughput divided by target-only throughput.
 
 ### Decode Mode Comparison (tok/s)
 
-| Prompt | Input tokens | Output tokens | Target-only | DFlash-2 (`--draft`) | Speedup |
-|---|---:|---:|---:|---:|---:|
-| Python binary search (limit 96) | 29 | 96 | 56.49 | 370.31 | 6.56× |
-| Python binary search (limit 256, EOS) | 29 | 141 | 55.88 | 407.59 | 7.29× |
-| Rust thread pool | 36 | 256 | 56.01 | 195.77 | 3.50× |
-| Introduce Beijing (Chinese) | 27 | 96 | 56.46 | 51.97 | 0.92× |
-| Short essay on reading (Chinese) | 30 | 192 | 56.24 | 46.68 | 0.83× |
-| Short essay on reading (English) | 31 | 192 | 56.28 | 79.06 | 1.40× |
-| Padded prompt + Python binary search | 2,079 | 96 | 53.43 | 216.11 | 4.04× |
+| Prompt | Input tokens | Output tokens | Target-only | Chain | Tree (`--draft`) | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| Python binary search (limit 96) | 29 | 96 | 56.64 | 374.33 | 419.01 | 7.40× |
+| Rust thread pool | 36 | 256 | 56.16 | 185.52 | 221.27 | 3.94× |
+| Introduce Beijing (Chinese) | 27 | 96 | 56.70 | 52.55 | 64.49 | 1.14× |
+| Short essay on reading (Chinese) | 30 | 192 | 56.45 | 47.21 | 59.06 | 1.05× |
+| Short essay on reading (English) | 31 | 192 | 56.46 | 80.91 | 106.21 | 1.88× |
+| **First five combined** | — | 832 | **56.41** | **84.02** | **104.89** | **1.86×** |
+| Python binary search (limit 256, EOS) | 29 | 141 | 56.14 | 412.08 | 447.15 | 7.96× |
+| Padded prompt + Python binary search | 2,079 | 96 | 53.61 | 218.20 | 251.71 | 4.70× |
 
 ### End-to-End Latency
 
-Times include prefill and the full HTTP response, but not model loading. The 2,079-token prompt saw a 4.04× decode speedup but only a 1.35× end-to-end speedup.
+Times include prefill and the full HTTP response, but not model loading. The 2,079-token prompt saw a 4.70× decode speedup but only a 1.37× end-to-end speedup.
 
 | Prompt | Target-only (s) | DFlash-2 (s) | Draft rounds |
 |---|---:|---:|---:|
-| Python binary search (limit 96) | 1.771 | 0.347 | 9 |
-| Python binary search (limit 256, EOS) | 2.595 | 0.434 | 12 |
-| Rust thread pool | 4.664 | 1.415 | 45 |
-| Introduce Beijing (Chinese) | 1.772 | 1.918 | 64 |
-| Short essay on reading (Chinese) | 3.485 | 4.182 | 141 |
-| Short essay on reading (English) | 3.484 | 2.507 | 83 |
-| Padded prompt + Python binary search | 4.892 | 3.615 | 14 |
+| Python binary search (limit 96) | 1.767 | 0.317 | 8 |
+| Rust thread pool | 4.651 | 1.265 | 40 |
+| Introduce Beijing (Chinese) | 1.765 | 1.564 | 52 |
+| Short essay on reading (Chinese) | 3.472 | 3.325 | 112 |
+| Short essay on reading (English) | 3.473 | 1.889 | 62 |
+| Python binary search (limit 256, EOS) | 2.583 | 0.404 | 11 |
+| Padded prompt + Python binary search | 4.896 | 3.563 | 12 |
 
-For each case, all six responses had identical output text. The short prompts are from [`scripts/check.py`](scripts/check.py) (`--suite`). The padded prompt was `"The following log is padding. Ignore it.\n" + " 0" * 1018 + "\nEnd of log. " + code`, where `code` is the Python binary search prompt.
+The short prompts are from [`scripts/check.py`](scripts/check.py) (`--suite`). The padded prompt was `"The following log is padding. Ignore it.\n" + " 0" * 1018 + "\nEnd of log. " + code`, where `code` is the Python binary search prompt.
 
 ### Context Capacity
 

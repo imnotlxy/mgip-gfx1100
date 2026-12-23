@@ -16,12 +16,14 @@ fn gpu_math() {
     integer_matrix();
     draft_filters();
     draft_selector();
+    commit_branch();
     draft_window();
     fused_quant();
     merge_long();
     for full in [0, 1] {
         kv_window(full);
         compare_attention(full);
+        branch_attention(full);
     }
 }
 
@@ -183,7 +185,10 @@ fn draft_window() {
     let actual = alloc(16 * 4096 * 4);
 
     for pos in (0..2080).step_by(16) {
-        Kernel::get(c"draft_kv.kd").run(128, &[q, k, v, cache, norm, norm, pos, 0]);
+        Kernel::get(c"draft_kv.kd").run(
+            128,
+            &[q, k, v, cache, norm, norm, pos, 0, 0xfedc_ba98_7654_3210],
+        );
     }
     for pos in [83u64, 2077] {
         let n = (pos.min(2048) + 16).div_ceil(64);
@@ -217,16 +222,58 @@ fn draft_selector() {
             .collect::<Vec<_>>(),
     );
     let edges = alloc(15 * 256 * 4);
-    let out = alloc(15 * 4);
-
     Kernel::get(c"lattice.kd").run(15 * 256, &[scores, ids, proj, codes, codes, edges, 3]);
-    Kernel::get(c"follow.kd").run(1, &[edges, ids, out]);
     flush();
 
-    let mut tokens = [0.; 15];
-    read(out, &mut tokens);
-    for (row, v) in tokens.iter().enumerate() {
-        assert_eq!(v.to_bits(), if row < 6 { 3 } else { 15 });
+    let mut logits = [0.; 15 * 256];
+    read(edges, &mut logits);
+    for (i, &value) in logits.iter().enumerate() {
+        let slot = i / 256;
+        let from = if slot == 0 { 3 } else { i / 16 % 16 };
+        let to = i % 16;
+        let bias = if slot == 6 { -32. } else { 32. };
+        assert_eq!(value, to as f32 + if from == to { bias } else { 0. });
+    }
+}
+
+// Commit rows 0 -> 2 -> 3 -> 5 across the ring boundary. In particular,
+// copying row 3 to row 2 must not destroy the source for row 1.
+fn commit_branch() {
+    const POS: usize = 2062;
+    const LIMIT: usize = POS + 16;
+    let local = alloc(39 * 2064 * 1024);
+    let global = alloc(13 * LIMIT * 320);
+    let draft = alloc(5 * 2064 * 4096);
+    let layouts = [
+        (local, 39, 2064, 1024),
+        (global, 13, LIMIT, 320),
+        (draft, 5, 2064, 4096),
+    ];
+    for (base, layers, capacity, stride) in layouts {
+        for layer in [0, layers - 1] {
+            for row in 0..6 {
+                let slot = layer * capacity + (POS + row) % capacity;
+                upload(
+                    base + (slot * stride) as u64,
+                    &vec![(layer * 16 + row) as f32; stride / 4],
+                );
+            }
+        }
+    }
+    Kernel::get(c"commit_path.kd").run(
+        (39u32 * 64 + 5 * 256 + 13 * 20).div_ceil(32),
+        &[local, global, draft, LIMIT as u64, POS as u64, 0x5320, 3],
+    );
+    flush();
+    for (base, layers, capacity, stride) in layouts {
+        for layer in [0, layers - 1] {
+            for (row, src) in [0, 2, 3, 5, 4, 5].into_iter().enumerate() {
+                let slot = layer * capacity + (POS + row) % capacity;
+                let mut data = vec![0.; stride / 4];
+                read(base + (slot * stride) as u64, &mut data);
+                assert!(data.iter().all(|&v| v == (layer * 16 + src) as f32));
+            }
+        }
     }
 }
 
@@ -342,6 +389,58 @@ fn compare_attention(full: u64) {
             (x - y).abs() < 0.004,
             "full={full}, element {i}: expected {x}, got {y}"
         );
+    }
+}
+
+// Verify a non-contiguous branch against the same keys and values compacted
+// into a linear cache. The skipped sibling slots contain unrelated tokens.
+fn branch_attention(full: u64) {
+    let q = buffer(&vec![0.125; 4096]);
+    let k = buffer(&vec![1.; 256]);
+    let v = buffer(&(0..272 * 256).map(|i| (i / 256) as f32).collect::<Vec<_>>());
+    let cache = alloc(272 * 1024);
+    let path = buffer(&[f32::from_bits(0x420), 0.]);
+    let prep = Kernel::get(c"prepare.kd");
+    let stride = if full == 0 { 1024 } else { 320 };
+    for (base, splits) in [(32u64, 5u64), (256, 9)] {
+        for i in 0..base + 5 {
+            prep.run(34, &[q, k, v + i * 1024, cache, i, full]);
+        }
+        let size = 32 * splits as usize * 132;
+        let tree = alloc(size * 4);
+        let linear = alloc(size * 4);
+        let groups = splits as u32;
+        if base == 32 {
+            Kernel::get(c"attention_var.kd")
+                .run(32 * groups, &[q, cache, base, full, tree, splits, 2, path]);
+        } else {
+            Kernel::get(c"tree_gqa.kd")
+                .run(2 * groups, &[q, cache, tree, base, full, splits, 2, path]);
+        }
+        flush();
+        for (dst, src) in [(1, 2), (2, 4)] {
+            copy(
+                cache + (base + dst) * stride,
+                cache + (base + src) * stride,
+                stride as usize,
+            );
+        }
+        if base == 32 {
+            Kernel::get(c"attention.kd")
+                .run(32 * groups, &[q, cache, 0, base + 2, full, linear, splits]);
+        } else {
+            Kernel::get(c"gqa.kd").run(2 * groups, &[q, cache, linear, base + 2, full, splits]);
+        }
+        flush();
+        let mut a = vec![0.; size];
+        let mut b = a.clone();
+        read(tree, &mut a);
+        read(linear, &mut b);
+        for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+            if i % 132 < 130 {
+                assert_eq!(x, y, "base={base}, full={full}, index={i}");
+            }
+        }
     }
 }
 
