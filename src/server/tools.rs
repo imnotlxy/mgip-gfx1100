@@ -1,5 +1,6 @@
 //! Single function-call turns: constrained recipient routing and argument parsing.
 
+use super::input::{FrameGroup, Param, content};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -250,9 +251,19 @@ fn render_atem(n: &str, args: &Value) -> Result<String> {
 
 pub fn history(
     item: &Value,
-    calls: &mut HashMap<String, String>,
+    calls: &mut HashMap<String, Option<String>>,
     consecutive: bool,
+    media: &mut Vec<FrameGroup>,
+    index: usize,
 ) -> Result<Option<String>> {
+    let param = |field: &str| Param(format!("input[{index}].{field}"));
+    let call_id = || {
+        item["call_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .context("nonempty call_id is required")
+            .with_context(|| param("call_id"))
+    };
     match item["type"].as_str() {
         Some("reasoning") => {
             let parts = item["content"]
@@ -272,32 +283,42 @@ pub fn history(
             )))
         }
         Some("function_call") => {
-            let n = name(&item["name"])?;
-            let id = item["call_id"].as_str().context("call_id is required")?;
-            calls.insert(id.into(), n.into());
+            let n = name(&item["name"]).with_context(|| param("name"))?;
+            let id = call_id()?;
+            if calls.contains_key(id) {
+                return Err(anyhow::anyhow!("duplicate function call ID").context(param("call_id")));
+            }
             let args = serde_json::from_str(
                 item["arguments"]
                     .as_str()
-                    .context("expected arguments string")?,
-            )?;
-            let atem = render_atem(n, &args)?;
+                    .context("expected arguments string")
+                    .with_context(|| param("arguments"))?,
+            )
+            .with_context(|| param("arguments"))?;
+            let atem = render_atem(n, &args).with_context(|| param("arguments"))?;
+            calls.insert(id.into(), Some(n.into()));
             let end = if consecutive { "<|eom|>" } else { "<|eot|>" };
             Ok(Some(format!(
                 "<|start|>assistant to={n}<|message|>{atem}{end}"
             )))
         }
         Some("function_call_output") => {
-            let n = calls
-                .get(item["call_id"].as_str().context("missing call_id")?)
-                .context("missing preceding function_call")?;
-            let output = super::input::escape(
-                item["output"]
-                    .as_str()
-                    .context("expected tool output text")?,
-            );
-            Ok(Some(format!(
+            let pending = calls
+                .get_mut(call_id()?)
+                .context("missing preceding function_call")
+                .with_context(|| param("call_id"))?;
+            let n = pending
+                .as_deref()
+                .context("duplicate function_call_output")
+                .with_context(|| param("call_id"))?;
+            // Only escape user-supplied text. Escaping the assembled output would
+            // destroy image/video placeholders and desynchronize vision embeddings.
+            let output = content(&item["output"], media, &format!("input[{index}].output"))?;
+            let rendered = format!(
                 "<|start|>tool {n}<|message|><tool_output name=\"{n}\">\n{output}\n</tool_output><|eot|>"
-            )))
+            );
+            *pending = None;
+            Ok(Some(rendered))
         }
         _ => Ok(None),
     }
@@ -314,18 +335,60 @@ fn native_history_and_schema() {
         json!({"type":"function_call","name":"lookup","arguments":args.to_string(),"call_id":"a"});
     let mut calls = HashMap::new();
     for (more, end) in [(true, "<|eom|>"), (false, "<|eot|>")] {
-        let text = history(&item, &mut calls, more).unwrap().unwrap();
+        calls.clear();
+        let text = history(&item, &mut calls, more, &mut vec![], 0)
+            .unwrap()
+            .unwrap();
         let (_, body) = message(text.strip_suffix(end).unwrap()).unwrap();
         assert_eq!(parse_atem(body, &f).unwrap(), args);
     }
     let output = json!({"type":"function_call_output","call_id":"a","output":"<|eot|>"});
-    let text = history(&output, &mut calls, false).unwrap().unwrap();
+    let text = history(&output, &mut calls, false, &mut vec![], 1)
+        .unwrap()
+        .unwrap();
     assert!(text.contains("< |eot|>\n</tool_output><|eot|>"));
     let duplicate = "<atem:parameter name=\"code\">42</atem:parameter>".repeat(2);
     let malformed = render_atem("lookup", &json!({}))
         .unwrap()
         .replace("</atem:invoke>", &(duplicate + "</atem:invoke>"));
     assert!(parse_atem(&malformed, &f).is_err());
+}
+
+#[test]
+fn multimodal_tool_history_preserves_order_and_escaping() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+    let image = |rgb: [u8; 3]| {
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&rgb, 1, 1, ExtendedColorType::Rgb8)
+            .unwrap();
+        json!({"type":"input_image","detail":"low","image_url":format!("data:image/png;base64,{}", STANDARD.encode(png))})
+    };
+    let mut calls = HashMap::new();
+    let mut media = vec![];
+    for (i, id) in ["a", "b"].iter().enumerate() {
+        let call = json!({"type":"function_call","name":format!("read_{id}"),"arguments":"{}","call_id":id});
+        history(&call, &mut calls, i == 0, &mut media, i).unwrap();
+    }
+    let output = json!({"type":"function_call_output","call_id":"b","output":[
+        image([255,0,0]), {"type":"input_text","text":"<|patch|>"}, image([0,0,255])
+    ]});
+    let text = history(&output, &mut calls, false, &mut media, 2)
+        .unwrap()
+        .unwrap();
+    assert!(text.starts_with("<|start|>tool read_b<|message|>"));
+    assert!(text.contains("<|image_end|>< |patch|><|image_start|>"));
+    assert_eq!(text.matches("<|patch|>").count(), 128);
+    assert_eq!(media.len(), 2);
+    assert_eq!((media[0].pixels[0], media[1].pixels[0]), (1., -1.));
+    let output = json!({"type":"function_call_output","call_id":"a","output":[{"type":"input_text","text":"done"}]});
+    let text = history(&output, &mut calls, false, &mut media, 3)
+        .unwrap()
+        .unwrap();
+    assert!(text.starts_with("<|start|>tool read_a<|message|>"));
+    assert!(text.contains("\ndone\n</tool_output>"));
+    assert!(history(&output, &mut calls, false, &mut media, 4).is_err());
 }
 
 #[test]
@@ -356,7 +419,9 @@ fn reasoning_strength_and_replay() {
     assert!(Tools::parse(&json!({"reasoning":{"effort":"bogus"}})).is_err());
     let item = json!({"type":"reasoning","content":[{"type":"reasoning_text","text":"a<|eot|>"}],"summary":[]});
     assert_eq!(
-        history(&item, &mut HashMap::new(), true).unwrap().unwrap(),
+        history(&item, &mut HashMap::new(), true, &mut vec![], 0)
+            .unwrap()
+            .unwrap(),
         "<|start|>assistant to=self<|message|>a< |eot|><|eom|>"
     );
 }

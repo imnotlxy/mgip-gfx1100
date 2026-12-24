@@ -37,7 +37,7 @@ cargo build --release --locked
 | `--model <PATH>` | **（必填）** | 主模型权重目录 |
 | `--draft <PATH>` | **（不启用）** | 指定草稿模型目录，启用 DFlash-2 树状验证。 |
 | `--kv-cache-mib <N>` | `1280` | KV 缓存及前缀快照的显存预算（MiB） |
-| `--prefix-cache` | `false` | 缓存纯文本提示前缀的滑窗状态 |
+| `--prefix-cache` | `false` | 缓存文本及多模态提示前缀的滑窗状态；同时比对视觉输入的尺寸、池化参数与像素 |
 | `--listen <ADDR>` | `127.0.0.1:8080` | 监听地址（设置 `MGIP_GFX1100_API_KEY` 启用 Bearer 鉴权） |
 | `--prompt <TEXT>` | — | 单次生成后退出（可配合 `--image`、`--video`） |
 
@@ -51,10 +51,6 @@ cargo build --release --locked
 ### Responses API
 
 支持 `/v1/responses` 子集（文本、`input_image`、`input_video`、SSE `stream`、`reasoning`、`store`、`previous_response_id`、函数调用），以及 `GET /health`、`GET /v1/models`、`GET /metrics`。
-
-Pi 使用 `openai-responses`，模型设 `reasoning: true`，再选择非关闭的思考级别。请求示例：`"reasoning":{"effort":"high"}`。`low`、`medium`、`high`、`xhigh` 对应 Muse 原生强度 8、32、256、512；`minimal` 按 `low` 处理，`none` 禁用推理通道。强度不是 token 上限。省略 `reasoning` 时不返回推理块。
-
-模型生成的推理原文在 `reasoning` 项的 `content[].text` 中返回（`type: "reasoning_text"`），可随 `input` 回传。即使带工具，推理和正文也分别通过 `response.reasoning_text.delta` 和 `response.output_text.delta` 实时发送。函数参数在完整解析后发送。不另生成摘要或加密内容；启用 `store` 会连同推理原文一起保存。
 
 ```sh
 curl -N http://127.0.0.1:8080/v1/responses \

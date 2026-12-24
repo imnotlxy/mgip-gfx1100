@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Smoke-test a running server. Only the Python standard library is needed."""
 import argparse
+import base64
+import struct
+import zlib
 import http.client
 import json
 import os
@@ -58,9 +61,66 @@ def run(prompt, n=96, **kwargs):
     return r
 
 
+def image_part(rgb):
+    # Deterministic RGB PNG without network access or Pillow.
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+    png = b'\x89PNG\r\n\x1a\n'
+    png += chunk(b'IHDR', struct.pack('>IIBBBBB', 64, 64, 8, 2, 0, 0, 0))
+    png += chunk(b'IDAT', zlib.compress((b'\0' + bytes(rgb) * 64) * 64)) + chunk(b'IEND', b'')
+    return dict(type='input_image', detail='auto', image_url='data:image/png;base64,' + base64.b64encode(png).decode())
+
+
+def check_visual_tools():
+    user = dict(role='user', content='Name the color of the image returned by read. One English word.')
+    call = dict(type='function_call', name='read', arguments='{"path":"test.png"}', call_id='call_img')
+    output = dict(type='function_call_output', call_id='call_img')
+    text = dict(type='input_text', text='Read image successfully.')
+    red, blue = image_part((255, 0, 0)), image_part((0, 0, 255))
+    for invalid in [None, 17, [text, {'type': 'input_image', 'image_url': 'data:image/png;base64,!'}],
+                    [text, {'type': 'input_file'}]]:
+        bad = dict(output, output=invalid)
+        err = request('POST', '/v1/responses', dict(input=[user, call, bad], stream=True), 400)['error']
+        assert err['param'] == 'input[2].output' + ('[1]' if isinstance(invalid, list) else ''), err
+    for invalid in [[user], [user, call, dict(output, output='ok')], [user, call, call]]:
+        err = request('POST', '/v1/responses', dict(input=invalid + [dict(output, output='ok')]), 400)['error']
+        assert err['param'].endswith('.call_id'), err
+    history = [user, call, dict(output, output=[text, red])]
+    first = run(history, 32, stream=True, store=True)
+    assert 'red' in first['output'][-1]['content'][0]['text'].lower()
+    repeat = run(history, 32)
+    assert repeat['output'][-1]['content'] == first['output'][-1]['content']
+    if args.prefix_cache:
+        assert repeat['usage']['input_tokens_details']['cached_tokens'] == first['usage']['input_tokens']
+    # Identical tokens and geometry, different pixels: must never reuse red KV.
+    other = run([user, call, dict(output, output=[text, blue])], 32, store=True)
+    assert other['usage']['input_tokens_details']['cached_tokens'] == 0
+    assert 'blue' in other['output'][-1]['content'][0]['text'].lower()
+    # Independent stored turns survive each other. Replay the first after deleting the second.
+    assert request('DELETE', '/v1/responses/' + other['id'])['deleted']
+    assert request('GET', '/v1/responses/' + first['id'])['id'] == first['id']
+    again = run('Repeat the color.', 32, previous_response_id=first['id'], stream=True)
+    assert 'red' in again['output'][-1]['content'][0]['text'].lower()
+    assert request('DELETE', '/v1/responses/' + first['id'])['deleted']
+    # previous_response_id must restore the pending call and keep error paths
+    # relative to the new request, not the prepended history.
+    read = dict(type='function', name='read', description='Read an image file.',
+                parameters=dict(type='object', properties={'path': {'type': 'string'}}, required=['path']))
+    pending = run('Read test.png and name its color in one English word.', tools=[read],
+                  tool_choice='required', store=True, stream=True)
+    result = dict(output, call_id=pending['output'][-1]['call_id'])
+    invalid = dict(input=[dict(result, output=[{'type': 'input_image'}])], previous_response_id=pending['id'])
+    err = request('POST', '/v1/responses', invalid, 400)['error']
+    assert err['param'] == 'input[0].output[0]', err
+    answer = run([dict(result, output=[blue])], 32, previous_response_id=pending['id'], stream=True)
+    assert 'blue' in answer['output'][-1]['content'][0]['text'].lower()
+    assert request('DELETE', '/v1/responses/' + pending['id'])['deleted']
+
+
 assert request('GET', '/health')['status'] == 'ok'
 assert request('GET', '/v1/models')['data'][0]['id'] == 'Muse-Glimmer-1.5-30B-INT4'
 request('POST', '/v1/responses', {'input': [], 'max_output_tokens': 0}, 400)
+check_visual_tools()
 r = run('What is 7 times 8? Just the number.', 12, store=True, stream=True)
 assert '56' in r['output'][0]['content'][0]['text']
 path = '/v1/responses/' + r['id']

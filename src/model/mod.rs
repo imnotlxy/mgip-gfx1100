@@ -363,6 +363,7 @@ struct Checkpoint {
     logits: u64,
     bytes: usize,
     tokens: Vec<u32>,
+    media: Vec<FrameGroup>,
     next: u32,
 }
 
@@ -399,6 +400,7 @@ impl Model {
             logits: alloc(VOCAB * 4),
             bytes,
             tokens: vec![],
+            media: vec![],
             next: 0,
         });
 
@@ -495,17 +497,22 @@ impl Model {
     }
 
     /// Global KV is append-only; only the sliding rings need a snapshot to restore
-    /// a cached text prompt after decode writes wrap around.
+    /// a cached prompt after decode writes wrap around. Vision placeholders do
+    /// not identify images, so also compare patch geometry and normalized pixels.
     pub fn prefill(
         &mut self,
         tokens: &[u32],
         groups: &[FrameGroup],
     ) -> Result<(u32, usize, usize)> {
-        self.media(groups)?;
         let (mut next, mut cached, mut row) = (0, 0, 0);
+        let mut cached_groups = 0;
 
         if let Some(cp) = &mut self.checkpoint {
-            if groups.is_empty() && !cp.tokens.is_empty() && tokens.starts_with(&cp.tokens) {
+            if !cp.tokens.is_empty()
+                && tokens.starts_with(&cp.tokens)
+                && groups.starts_with(&cp.media)
+            {
+                cached_groups = cp.media.len();
                 gpu::copy(cp.active, cp.saved, cp.bytes);
                 next = cp.next;
                 if tokens.len() == cp.tokens.len() {
@@ -514,7 +521,10 @@ impl Model {
                 cached = cp.tokens.len();
             }
             cp.tokens.clear();
+            cp.media.clear();
         }
+        // Only placeholders in the uncached suffix consume vision embeddings.
+        self.media(&groups[cached_groups..])?;
 
         for (i, ids) in tokens[cached..].chunks(16).enumerate() {
             let pos = cached + i * 16;
@@ -527,14 +537,13 @@ impl Model {
             }
         }
 
-        if let Some(cp) = &mut self.checkpoint
-            && groups.is_empty()
-        {
+        if let Some(cp) = &mut self.checkpoint {
             if cached != tokens.len() {
                 gpu::copy(cp.saved, cp.active, cp.bytes);
                 gpu::copy(cp.logits, self.buf[8] + (row * VOCAB * 4) as u64, VOCAB * 4);
             }
             cp.tokens.extend_from_slice(tokens);
+            cp.media.extend_from_slice(groups);
             cp.next = next;
         }
         Ok((next, cached, row))

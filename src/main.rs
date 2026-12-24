@@ -20,7 +20,7 @@ struct Args {
     /// Optional DFlash-2 draft model directory (enables speculative decoding).
     #[arg(long)]
     draft: Option<PathBuf>,
-    /// Snapshot the last text prompt's sliding rings inside the KV budget.
+    /// Snapshot the last prompt's sliding rings inside the KV budget.
     #[arg(long)]
     prefix_cache: bool,
     #[arg(long, default_value_t = 1280)]

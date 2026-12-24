@@ -37,7 +37,7 @@ Pass `--model <PATH>` for the main weights and optionally `--draft <PATH>` to en
 | `--model <PATH>` | **(required)** | Main model directory |
 | `--draft <PATH>` | **(disabled)** | Specify the draft model directory to enable DFlash-2 tree verification. |
 | `--kv-cache-mib <N>` | `1280` | VRAM budget (MiB) for KV caches and optional prefix snapshot |
-| `--prefix-cache` | `false` | Cache sliding-window state for repeated text prompt prefixes |
+| `--prefix-cache` | `false` | Cache sliding-window state for repeated text and multimodal prefixes; compare visual geometry, pooling and pixels |
 | `--listen <ADDR>` | `127.0.0.1:8080` | Server bind address (set `MGIP_GFX1100_API_KEY` for Bearer auth) |
 | `--prompt <TEXT>` | — | Run a single generation and exit (supports `--image`, `--video`) |
 
@@ -51,10 +51,6 @@ Minimum `--kv-cache-mib` with DFlash-2 enabled:
 ### Responses API
 
 Supports a subset of `/v1/responses` (text, `input_image`, `input_video`, SSE `stream`, `reasoning`, `store`, `previous_response_id`, function tools), plus `GET /health`, `GET /v1/models`, and `GET /metrics`.
-
-For Pi, use `openai-responses`, set `reasoning: true` on the model and select a thinking level other than off. Send e.g. `"reasoning":{"effort":"high"}`. Muse maps `low`, `medium`, `high`, `xhigh` to strengths 8, 32, 256, 512 (not token limits). `minimal` aliases `low`; `none` disables the reasoning channel. Omitting `reasoning` keeps reasoning out of the response.
-
-Generated reasoning is returned verbatim as `reasoning` items with `reasoning_text` content parts. Replay these items in `input`. Even with tools, reasoning and messages stream via `response.reasoning_text.delta` and `response.output_text.delta`; function arguments are sent after parsing. No separate summaries or encrypted content are generated. `store` also retains any returned reasoning.
 
 ```sh
 curl -N http://127.0.0.1:8080/v1/responses \

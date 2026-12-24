@@ -12,6 +12,7 @@ use anyhow::{Result, ensure};
 use input::Input;
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     io::{Read, Write},
     net::SocketAddr,
     time::{SystemTime, UNIX_EPOCH},
@@ -21,6 +22,8 @@ use tokenizers::Tokenizer;
 
 const NAME: &str = "Muse-Glimmer-1.5-30B-INT4";
 const MAX_BODY: u64 = 24 << 20;
+const STORE_MAX_ITEMS: usize = 32;
+const STORE_MAX_BYTES: usize = 96 << 20;
 
 fn reply(req: Request, status: u16, body: Value) -> Result<()> {
     req.respond(
@@ -48,10 +51,56 @@ fn error(req: Request, status: u16, msg: &str) -> Result<()> {
     )
 }
 
-/// Retains at most one explicitly stored response (`store: true`) in memory.
+/// Explicitly stored turns are independent snapshots. Bound both the entry
+/// count and serialized bytes: replayed image data can dwarf the response.
+#[derive(Default)]
+struct Store(VecDeque<Stored>);
+
 struct Stored {
-    response: Value,
-    messages: Vec<Value>,
+    id: String,
+    response: Vec<u8>,
+    messages: Vec<u8>,
+}
+
+impl Store {
+    fn get(&self, id: &str) -> Option<&Stored> {
+        self.0.iter().find(|s| s.id == id)
+    }
+
+    fn insert(&mut self, response: &Value, messages: &[Value]) -> Result<()> {
+        let entry = Stored {
+            id: response["id"].as_str().unwrap().into(),
+            response: serde_json::to_vec(response)?,
+            messages: serde_json::to_vec(messages)?,
+        };
+        self.0.push_back(entry);
+        let mut bytes: usize = self
+            .0
+            .iter()
+            .map(|s| s.response.len() + s.messages.len())
+            .sum();
+        while self.0.len() > 1 && (self.0.len() > STORE_MAX_ITEMS || bytes > STORE_MAX_BYTES) {
+            let oldest = self.0.pop_front().unwrap();
+            bytes -= oldest.response.len() + oldest.messages.len();
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn stored_turns_evict_oldest_only() {
+    let mut store = Store::default();
+    for i in 0..=STORE_MAX_ITEMS {
+        store
+            .insert(
+                &json!({"id": i.to_string()}),
+                &[json!({"role":"user", "content":"hello"})],
+            )
+            .unwrap();
+    }
+    assert!(store.get("0").is_none());
+    assert!(store.get("1").is_some());
+    assert!(store.get(&STORE_MAX_ITEMS.to_string()).is_some());
 }
 
 struct Turn {
@@ -60,12 +109,7 @@ struct Turn {
     previous: Value,
 }
 
-fn parse(
-    req: &mut Request,
-    tok: &Tokenizer,
-    limit: usize,
-    stored: Option<&Stored>,
-) -> Result<Turn> {
+fn parse(req: &mut Request, tok: &Tokenizer, limit: usize, stored: &Store) -> Result<Turn> {
     let mut bytes = Vec::new();
     req.as_reader().take(MAX_BODY + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= MAX_BODY, "request exceeds 24 MiB");
@@ -82,16 +126,21 @@ fn parse(
     };
     let previous = v["previous_response_id"].take();
     let mut history = None;
+    let mut prior_len = 0;
 
     if store || !previous.is_null() {
-        let mut messages = if previous.is_null() {
+        let mut messages: Vec<Value> = if previous.is_null() {
             vec![]
         } else {
             let prior = stored
-                .filter(|s| s.response["id"] == previous)
-                .ok_or_else(|| anyhow::anyhow!("unknown previous_response_id"))?;
-            prior.messages.clone()
+                .get(previous.as_str().unwrap_or_default())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("unknown previous_response_id")
+                        .context(input::Param("previous_response_id".into()))
+                })?;
+            serde_json::from_slice(&prior.messages)?
         };
+        prior_len = messages.len();
         match v["input"].take() {
             Value::String(s) => messages.push(json!({"role": "user", "content": s})),
             Value::Array(items) if !items.is_empty() => messages.extend(items),
@@ -104,7 +153,7 @@ fn parse(
         v["input"] = Value::Array(messages);
     }
 
-    let input = Input::parse(&v, tok, limit)?;
+    let input = Input::parse_with_history(&v, tok, limit, prior_len)?;
     if store && let Value::Array(items) = v["input"].take() {
         history = Some(items);
     }
@@ -231,20 +280,20 @@ fn handle(
     mut req: Request,
     m: &mut Model,
     tok: &Tokenizer,
-    stored: &mut Option<Stored>,
+    stored: &mut Store,
     stats: &std::sync::Mutex<Stats>,
 ) -> Result<()> {
     match (req.method(), req.url()) {
         (&Method::Get | &Method::Delete, path) if path.starts_with("/v1/responses/") => {
             let id = &path[14..];
-            let Some(item) = stored.as_ref().filter(|s| s.response["id"] == id) else {
+            let Some(item) = stored.get(id) else {
                 return error(req, 404, "unknown response");
             };
             if req.method() == &Method::Get {
-                return reply(req, 200, item.response.clone());
+                return reply(req, 200, serde_json::from_slice(&item.response)?);
             }
             let result = json!({"id": id, "object": "response.deleted", "deleted": true});
-            *stored = None;
+            stored.0.retain(|s| s.id != id);
             return reply(req, 200, result);
         }
         (&Method::Post, "/v1/responses") => {}
@@ -255,9 +304,16 @@ fn handle(
         input,
         history,
         previous,
-    } = match parse(&mut req, tok, m.limit, stored.as_ref()) {
+    } = match parse(&mut req, tok, m.limit, stored) {
         Ok(i) => i,
-        Err(e) => return error(req, 400, &e.to_string()),
+        Err(e) => {
+            let param = e.downcast_ref::<input::Param>().map(|p| p.0.as_str());
+            return reply(
+                req,
+                400,
+                json!({"error": {"message":format!("{e:#}"),"type":"invalid_request_error","code":"invalid_value","param":param}}),
+            );
+        }
     };
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
@@ -379,10 +435,7 @@ fn handle(
 
     if let Some(mut messages) = history {
         messages.extend(items);
-        *stored = Some(Stored {
-            response: result.clone(),
-            messages,
-        });
+        stored.insert(&result, &messages)?;
     }
 
     if let Some(mut s) = stream {
@@ -404,7 +457,7 @@ pub fn serve(addr: SocketAddr, m: &mut Model, tok: &Tokenizer) -> Result<()> {
     let server = Server::http(addr).map_err(anyhow::Error::from_boxed)?;
     eprintln!("listening on http://{}", server.server_addr());
 
-    let mut stored = None;
+    let mut stored = Store::default();
     let stats = std::sync::Mutex::new(Stats::default());
     let limit = m.limit;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);

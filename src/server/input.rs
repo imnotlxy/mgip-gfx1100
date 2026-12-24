@@ -9,8 +9,9 @@ use serde_json::Value;
 use std::io::Cursor;
 use tokenizers::Tokenizer;
 
+#[derive(Clone, PartialEq)]
 pub struct FrameGroup {
-    pub pixels: Vec<f32>,
+    pub pixels: std::sync::Arc<[f32]>,
     pub width: usize,
     pub height: usize,
     pub pool: usize,
@@ -138,7 +139,7 @@ fn patchify(a: &RgbImage, b: &RgbImage, pool: usize) -> FrameGroup {
         }
     }
     FrameGroup {
-        pixels: data,
+        pixels: data.into(),
         width: width as usize,
         height: height as usize,
         pool,
@@ -151,66 +152,102 @@ pub(super) fn escape(text: &str) -> String {
         .replace("<video>", "< video>")
 }
 
-fn content(value: &Value, media: &mut Vec<FrameGroup>) -> Result<String> {
+/// Keep the JSON path separate from the diagnostic so Responses clients can
+/// locate malformed parts without logging the prompt or base64 payload.
+#[derive(Debug)]
+pub(super) struct Param(pub String);
+
+impl std::fmt::Display for Param {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+pub(super) fn content(value: &Value, media: &mut Vec<FrameGroup>, path: &str) -> Result<String> {
     if let Some(s) = value.as_str() {
         return Ok(escape(s));
     }
 
     let mut body = String::new();
-    for part in value
+    let parts = value
         .as_array()
-        .context("expected text or a list of content parts")?
-    {
-        match part["type"].as_str() {
-            Some("input_text" | "output_text") => {
-                body += &escape(part["text"].as_str().context("missing text")?)
-            }
-            Some("input_image") => {
-                ensure!(media.len() < MAX_GROUPS, "too many images");
-                let img = frame(
-                    part["image_url"].as_str().context("missing image_url")?,
-                    part["detail"] != "low",
-                )?;
-                let group = patchify(&img, &img, 1);
-                body += "<|image_start|>";
-                body += &"<|patch|>".repeat(group.tokens());
-                media.push(group);
-                body += "<|image_end|>";
-            }
-            Some("input_video") => {
-                let frames = part["frames"]
-                    .as_array()
-                    .context("input_video.frames must contain 2 fps image data URLs")?;
-                ensure!(
-                    !frames.is_empty() && frames.len().div_ceil(2) + media.len() <= MAX_GROUPS,
-                    "invalid number of video frames"
-                );
-                body += "<|vid_start|>";
-                for (i, pair) in frames.chunks(2).enumerate() {
-                    if i > 0 {
-                        body += "<|vid_frame_separator|>";
-                    }
-                    let a = frame(pair[0].as_str().context("invalid frame")?, false)?;
-                    let b = if pair.len() == 1 {
-                        a.clone()
-                    } else {
-                        frame(pair[1].as_str().context("invalid frame")?, false)?
-                    };
-                    let group = patchify(&a, &b, 2);
-                    body += &format!("Time: {i}.0s");
-                    body += &"<|video|>".repeat(group.tokens());
-                    media.push(group);
-                }
-                body += "<|vid_end|>";
-            }
-            _ => bail!("unsupported content part"),
-        }
+        .context("expected text or a list of content parts")
+        .with_context(|| Param(path.into()))?;
+    for (i, part) in parts.iter().enumerate() {
+        append_part(part, media, &mut body).with_context(|| Param(format!("{path}[{i}]")))?;
     }
     Ok(body)
 }
 
+fn append_part(part: &Value, media: &mut Vec<FrameGroup>, body: &mut String) -> Result<()> {
+    match part["type"].as_str() {
+        Some("input_text" | "output_text") => {
+            body.push_str(&escape(part["text"].as_str().context("missing text")?))
+        }
+        Some("input_image") => {
+            ensure!(media.len() < MAX_GROUPS, "too many images");
+            let high = match &part["detail"] {
+                Value::Null => true,
+                Value::String(s) if matches!(s.as_str(), "auto" | "high" | "original") => true,
+                Value::String(s) if s == "low" => false,
+                _ => bail!("invalid image detail"),
+            };
+            let img = frame(
+                part["image_url"].as_str().context("missing image_url")?,
+                high,
+            )
+            .context("invalid image_url (expected a base64 PNG, JPEG or WebP data URL)")?;
+            let group = patchify(&img, &img, 1);
+            body.push_str("<|image_start|>");
+            body.push_str(&"<|patch|>".repeat(group.tokens()));
+            media.push(group);
+            body.push_str("<|image_end|>");
+        }
+        Some("input_video") => {
+            let frames = part["frames"]
+                .as_array()
+                .context("input_video.frames must contain 2 fps image data URLs")?;
+            ensure!(
+                !frames.is_empty() && frames.len().div_ceil(2) + media.len() <= MAX_GROUPS,
+                "invalid number of video frames"
+            );
+            body.push_str("<|vid_start|>");
+            for (i, pair) in frames.chunks(2).enumerate() {
+                if i > 0 {
+                    body.push_str("<|vid_frame_separator|>");
+                }
+                let a = frame(pair[0].as_str().context("invalid frame")?, false)?;
+                let b = if pair.len() == 1 {
+                    a.clone()
+                } else {
+                    frame(pair[1].as_str().context("invalid frame")?, false)?
+                };
+                let group = patchify(&a, &b, 2);
+                body.push_str(&format!("Time: {i}.0s"));
+                body.push_str(&"<|video|>".repeat(group.tokens()));
+                media.push(group);
+            }
+            body.push_str("<|vid_end|>");
+        }
+        Some("input_file") => bail!("input_file is not supported; use input_text or input_image"),
+        _ => bail!(
+            "unsupported content part; expected input_text, output_text, input_image or input_video"
+        ),
+    }
+    Ok(())
+}
+
 impl Input {
     pub fn parse(req: &Value, tok: &Tokenizer, limit: usize) -> Result<Self> {
+        Self::parse_with_history(req, tok, limit, 0)
+    }
+
+    pub(super) fn parse_with_history(
+        req: &Value,
+        tok: &Tokenizer,
+        limit: usize,
+        prior_len: usize,
+    ) -> Result<Self> {
         let tools = Tools::parse(req)?;
         ensure!(
             req["previous_response_id"].is_null(),
@@ -258,7 +295,7 @@ impl Input {
             text += "\n\n";
         }
         if merge_first {
-            text += &content(&first["content"], &mut media)?;
+            text += &content(&first["content"], &mut media, "input[0].content")?;
             text += "\n\n";
         }
         text += &tools.system();
@@ -274,7 +311,9 @@ impl Input {
                             || next["type"] == "reasoning"
                             || next["role"] == "assistant"
                     });
-                    if let Some(s) = tools::history(m, &mut calls, consecutive)? {
+                    // Report indexes relative to the request, not the prepended stored turn.
+                    let i = i.saturating_sub(prior_len);
+                    if let Some(s) = tools::history(m, &mut calls, consecutive, &mut media, i)? {
                         text += &s;
                         continue;
                     }
@@ -286,7 +325,10 @@ impl Input {
                         Some("assistant") => "assistant to=user",
                         Some("system") => "system",
                         Some("developer") => "developer",
-                        _ => bail!("unsupported message role"),
+                        _ => {
+                            return Err(anyhow::anyhow!("unsupported message role or item type")
+                                .context(Param(format!("input[{i}]"))));
+                        }
                     };
                     let end = if role == "assistant to=commentary" {
                         "<|eom|>"
@@ -295,7 +337,7 @@ impl Input {
                     };
                     text += &format!(
                         "<|start|>{role}<|message|>{}{end}",
-                        content(&m["content"], &mut media)?
+                        content(&m["content"], &mut media, &format!("input[{i}].content"))?
                     );
                 }
             }
