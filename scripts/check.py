@@ -35,6 +35,9 @@ def request(method, path, data=None, expected=200):
             parts = [e for e in events if e.get('output_index') == i]
             assert parts[0]['type'] == 'response.output_item.added'
             assert parts[-1]['type'] == 'response.output_item.done' and parts[-1]['item'] == item
+            if item['type'] == 'reasoning':
+                assert item['content'][0]['type'] == 'reasoning_text'
+                assert all(e['type'] == 'response.reasoning_text.delta' for e in parts if 'delta' in e)
             deltas = ''.join(e['delta'] for e in parts if 'delta' in e)
             assert deltas == (item['arguments'] if item['type'] == 'function_call' else item['content'][0]['text'])
         return result
@@ -67,6 +70,19 @@ assert request('DELETE', path)['deleted']
 request('GET', path, expected=404)
 weather = {'type': 'function', 'name': 'get_weather', 'description': 'Find the weather in a city.',
            'parameters': {'type': 'object', 'properties': {'city': {'type': 'string'}}, 'required': ['city']}}
+# Pi sends tools even on normal text turns and replays reasoning items verbatim.
+question = 'What is 127 times 243? Answer with only the number.'
+r = run(question, 512, tools=[weather], reasoning={'effort': 'high', 'summary': 'auto'}, stream=True)
+assert r['output'][0]['type'] == 'reasoning' and r['output'][0]['content'][0]['text']
+assert r['usage']['output_tokens_details']['reasoning_tokens'] > 0
+assert r['output'][-1]['type'] == 'message'
+history = [dict(role='user', content=question), *r['output'], dict(role='user', content='Add two.')]
+r = run(history, 64, tools=[weather], reasoning={'effort': 'none'}, stream=True)
+assert all(item['type'] != 'reasoning' for item in r['output'])
+assert r['usage']['output_tokens_details']['reasoning_tokens'] == 0
+r = run(question, 24, reasoning={'effort': 'high'})
+assert r['output'][0]['type'] == 'reasoning' and r['output'][0]['status'] == 'incomplete'
+assert r['usage']['output_tokens_details']['reasoning_tokens'] > 0
 r = run('What is the weather in Paris?', tools=[weather], tool_choice='required', stream=True)
 assert r['output'][0]['name'] == 'get_weather'
 assert 'Paris' in json.loads(r['output'][0]['arguments'])['city']

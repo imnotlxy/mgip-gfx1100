@@ -50,7 +50,11 @@ cargo build --release --locked
 
 ### Responses API
 
-支持 `/v1/responses` 子集（文本、`input_image`、`input_video`、SSE `stream`、`store`、`previous_response_id`、函数调用），以及 `GET /health`、`GET /v1/models`、`GET /metrics`。
+支持 `/v1/responses` 子集（文本、`input_image`、`input_video`、SSE `stream`、`reasoning`、`store`、`previous_response_id`、函数调用），以及 `GET /health`、`GET /v1/models`、`GET /metrics`。
+
+Pi 使用 `openai-responses`，模型设 `reasoning: true`，再选择非关闭的思考级别。请求示例：`"reasoning":{"effort":"high"}`。`low`、`medium`、`high`、`xhigh` 对应 Muse 原生强度 8、32、256、512；`minimal` 按 `low` 处理，`none` 禁用推理通道。强度不是 token 上限。省略 `reasoning` 时不返回推理块。
+
+模型生成的推理原文在 `reasoning` 项的 `content[].text` 中返回（`type: "reasoning_text"`），可随 `input` 回传。即使带工具，推理和正文也分别通过 `response.reasoning_text.delta` 和 `response.output_text.delta` 实时发送。函数参数在完整解析后发送。不另生成摘要或加密内容；启用 `store` 会连同推理原文一起保存。
 
 ```sh
 curl -N http://127.0.0.1:8080/v1/responses \

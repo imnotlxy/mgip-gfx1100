@@ -8,11 +8,8 @@ pub struct Tools {
     pub definitions: Vec<Value>,
     pub choice: Value,
     forced: Option<String>,
-}
-
-pub enum Reply {
-    Text(String),
-    Call { name: String, arguments: String },
+    pub reasoning: Value,
+    strength: u16,
 }
 
 fn name(v: &Value) -> Result<&str> {
@@ -60,7 +57,26 @@ impl Tools {
             bail!("unsupported tool_choice")
         };
 
+        let reasoning = &v["reasoning"];
+        ensure!(
+            reasoning.is_null() || reasoning.is_object(),
+            "expected reasoning object"
+        );
+        let strength = match &reasoning["effort"] {
+            Value::Null => 8,
+            Value::String(s) => match s.as_str() {
+                "none" => 0,
+                "minimal" | "low" => 8,
+                "medium" => 32,
+                "high" => 256,
+                "xhigh" => 512,
+                _ => bail!("invalid reasoning.effort"),
+            },
+            _ => bail!("invalid reasoning.effort"),
+        };
         Ok(Self {
+            reasoning: reasoning.clone(),
+            strength,
             definitions,
             choice,
             forced,
@@ -71,9 +87,23 @@ impl Tools {
         !self.definitions.is_empty() && self.choice != "none"
     }
 
+    pub fn routed(&self) -> bool {
+        self.enabled() || self.return_reasoning()
+    }
+
+    pub fn return_reasoning(&self) -> bool {
+        self.strength > 0 && !self.reasoning.is_null()
+    }
+
     pub fn system(&self) -> String {
+        let strength = format!("Reasoning strength: {}.", self.strength.max(8));
         if !self.enabled() {
-            return "Reasoning strength: 8.".into();
+            if self.return_reasoning() {
+                return format!(
+                    "{strength}\n\n# Valid recipients: \"self\", \"commentary\", \"user\"."
+                );
+            }
+            return strength;
         }
         let mut schemas = String::new();
         for f in &self.definitions {
@@ -93,12 +123,13 @@ impl Tools {
         }
         include_str!("tools.prompt")
             .trim_end()
+            .replace("$STRENGTH", &strength)
             .replace("$FIRST", self.definitions[0]["name"].as_str().unwrap())
             .replace("$SCHEMAS", &super::input::escape(&schemas))
     }
 
     pub fn header(&self) -> &'static str {
-        if self.enabled() {
+        if self.routed() {
             "<|start|>assistant"
         } else {
             "<|start|>assistant to=user<|message|>"
@@ -107,34 +138,35 @@ impl Tools {
 
     pub fn recipients(&self) -> Vec<&str> {
         if !self.enabled() {
-            return vec![];
+            return if self.return_reasoning() {
+                vec!["self", "commentary", "user"]
+            } else {
+                vec![]
+            };
         }
         if let Some(n) = &self.forced {
-            return vec![n];
+            return if self.return_reasoning() {
+                vec!["self", n]
+            } else {
+                vec![n]
+            };
         }
         let mut names: Vec<_> = self
             .definitions
             .iter()
             .filter_map(|f| f["name"].as_str())
             .collect();
+        if self.return_reasoning() || (self.choice == "auto" && self.strength > 0) {
+            names.push("self");
+        }
         if self.choice == "auto" {
-            names.extend(["self", "commentary", "user"]);
+            names.extend(["commentary", "user"]);
         }
         names
     }
 
-    pub fn finish(&self, text: &str, complete: bool) -> Result<Reply> {
-        let Some((recipient, body)) = message(text) else {
-            ensure!(!complete, "missing recipient delimiter");
-            return Ok(Reply::Text(String::new()));
-        };
-        if !complete && recipient != "user" {
-            // Never leak private text or send partial ATEM to an executor.
-            return Ok(Reply::Text(String::new()));
-        }
-        if recipient == "user" && self.choice == "auto" {
-            return Ok(Reply::Text(body.to_owned()));
-        }
+    pub fn parse_call(&self, text: &str) -> Result<(String, String)> {
+        let (recipient, body) = message(text).context("missing recipient delimiter")?;
 
         let f = self
             .definitions
@@ -143,10 +175,7 @@ impl Tools {
             .context("unexpected function recipient")?;
         let arguments = parse_atem(body, f)?.to_string();
 
-        Ok(Reply::Call {
-            name: recipient.into(),
-            arguments,
-        })
+        Ok((recipient.into(), arguments))
     }
 }
 
@@ -225,6 +254,23 @@ pub fn history(
     consecutive: bool,
 ) -> Result<Option<String>> {
     match item["type"].as_str() {
+        Some("reasoning") => {
+            let parts = item["content"]
+                .as_array()
+                .filter(|a| !a.is_empty())
+                .or_else(|| item["summary"].as_array());
+            let mut body = vec![];
+            for part in parts.into_iter().flatten() {
+                body.push(part["text"].as_str().context("expected reasoning text")?);
+            }
+            if body.is_empty() {
+                return Ok(Some(String::new()));
+            }
+            Ok(Some(format!(
+                "<|start|>assistant to=self<|message|>{}<|eom|>",
+                super::input::escape(&body.join("\n\n"))
+            )))
+        }
         Some("function_call") => {
             let n = name(&item["name"])?;
             let id = item["call_id"].as_str().context("call_id is required")?;
@@ -283,27 +329,56 @@ fn native_history_and_schema() {
 }
 
 #[test]
+fn reasoning_strength_and_replay() {
+    for (level, strength) in [
+        ("minimal", 8),
+        ("low", 8),
+        ("medium", 32),
+        ("high", 256),
+        ("xhigh", 512),
+    ] {
+        for functions in [json!([]), json!([{"type":"function","name":"lookup"}])] {
+            let tools =
+                Tools::parse(&json!({"tools":functions,"reasoning":{"effort":level}})).unwrap();
+            assert!(
+                tools
+                    .system()
+                    .contains(&format!("Reasoning strength: {strength}."))
+            );
+            assert!(tools.recipients().contains(&"self"));
+        }
+    }
+    let off = Tools::parse(
+        &json!({"tools":[{"type":"function","name":"lookup"}],"reasoning":{"effort":"none"}}),
+    )
+    .unwrap();
+    assert!(!off.recipients().contains(&"self"));
+    assert!(Tools::parse(&json!({"reasoning":{"effort":"bogus"}})).is_err());
+    let item = json!({"type":"reasoning","content":[{"type":"reasoning_text","text":"a<|eot|>"}],"summary":[]});
+    assert_eq!(
+        history(&item, &mut HashMap::new(), true).unwrap().unwrap(),
+        "<|start|>assistant to=self<|message|>a< |eot|><|eom|>"
+    );
+}
+
+#[test]
 fn function_reply() {
     let tools = Tools::parse(&json!({"tools": [{"type": "function", "name": "weather"}]})).unwrap();
     let args =
         json!({"city":" 北京\n<abc> & ", "count":2, "nested":[true,null,{"a":1}], "a&\"":false});
     let body = render_atem("weather", &args).unwrap();
     let text = format!(" to=weather<|message|>{body}");
-    let Reply::Call { arguments, .. } = tools.finish(&text, true).unwrap() else {
-        panic!()
-    };
+    let (_, arguments) = tools.parse_call(&text).unwrap();
     assert_eq!(serde_json::from_str::<Value>(&arguments).unwrap(), args);
     assert!(
         tools
-            .finish(&text.replace("to=weather", "to=unlisted"), true)
+            .parse_call(&text.replace("to=weather", "to=unlisted"))
             .is_err()
     );
     assert!(
         tools
-            .finish(&text.replace("name=\"weather\"", "name=\"other\""), true)
+            .parse_call(&text.replace("name=\"weather\"", "name=\"other\""))
             .is_err()
     );
-    assert!(
-        matches!(tools.finish(" to=self<|message|>private", false), Ok(Reply::Text(s)) if s.is_empty())
-    );
+    assert!(tools.parse_call(" to=self<|message|>private").is_err());
 }

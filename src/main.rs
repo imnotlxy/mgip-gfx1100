@@ -82,8 +82,10 @@ fn main() -> Result<()> {
             &tok,
             model.limit,
         )?;
-        engine::generate(&mut model, &tok, &input, |s| {
-            print!("{s}");
+        engine::generate(&mut model, &tok, &input, |_, delta| {
+            if let Some(s) = delta {
+                print!("{s}");
+            }
             std::io::stdout().flush()?;
             Ok(())
         })?;

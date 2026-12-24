@@ -1,6 +1,7 @@
 //! Single-stream HTTP server implementing a subset of the OpenAI Responses API.
 
 pub mod input;
+mod output;
 pub mod tools;
 
 use crate::{
@@ -17,7 +18,6 @@ use std::{
 };
 use tiny_http::{Method, Request, Response, Server};
 use tokenizers::Tokenizer;
-use tools::Reply;
 
 const NAME: &str = "Muse-Glimmer-1.5-30B-INT4";
 const MAX_BODY: u64 = 24 << 20;
@@ -261,7 +261,7 @@ fn handle(
     };
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
-    let mid = format!("msg_{}", now.as_nanos());
+    let mut blocks = output::Blocks::default();
     let mut result = json!({
         "id": format!("resp_{:032x}", rand::random::<u128>()),
         "object": "response",
@@ -276,19 +276,12 @@ fn handle(
         "top_p": input.top_p,
         "max_output_tokens": input.max,
         "parallel_tool_calls": false,
+        "reasoning": input.tools.reasoning,
         "tools": input.tools.definitions,
         "tool_choice": input.tools.choice,
         "store": history.is_some(),
         "previous_response_id": previous,
     });
-    let mut message = json!({
-        "id": mid,
-        "type": "message",
-        "role": "assistant",
-        "status": "in_progress",
-        "content": [],
-    });
-    let mut part = json!({"type": "output_text", "text": "", "annotations": [], "logprobs": []});
     let mut request = Some(req);
 
     let mut stream = if input.stream {
@@ -296,39 +289,21 @@ fn handle(
         for name in ["response.created", "response.in_progress"] {
             s.send(name, json!({"response": result}))?;
         }
-        if !input.tools.enabled() {
-            s.send(
-                "response.output_item.added",
-                json!({"output_index": 0, "item": message}),
-            )?;
-            s.send(
-                "response.content_part.added",
-                json!({"item_id": mid, "output_index": 0, "content_index": 0, "part": part}),
-            )?;
-        }
         Some(s)
     } else {
         None
     };
 
-    let out = generate(m, tok, &input, |delta| {
-        if !input.tools.enabled()
-            && let Some(s) = &mut stream
-        {
-            s.send(
-                "response.output_text.delta",
-                json!({"item_id": mid, "output_index": 0, "content_index": 0, "delta": delta, "logprobs": []}),
-            )?;
-        }
-        Ok(())
-    });
-    let out = out.and_then(|mut o| {
-        let item = if input.tools.enabled() {
-            input.tools.finish(&o.text, o.stopped)?
+    let out = generate(m, tok, &input, |channel, delta| {
+        blocks.update(&mut stream, channel, delta)
+    })
+    .and_then(|o| {
+        let call = if o.function && o.stopped {
+            Some(input.tools.parse_call(&o.text)?)
         } else {
-            Reply::Text(std::mem::take(&mut o.text))
+            None
         };
-        Ok((o, item))
+        Ok((o, call))
     });
 
     let (out, item) = match out {
@@ -355,97 +330,44 @@ fn handle(
         result["incomplete_details"] = json!({"reason": "max_output_tokens"});
     }
 
-    let mut items = Vec::new();
-    for (i, text) in out.commentary.iter().enumerate() {
-        let id = format!("{mid}_{i}");
-        let mut note = json!({"id":id,"type":"message","role":"assistant","phase":"commentary","status":"in_progress","content":[]});
-        let mut body = part.clone();
+    blocks.finish(&mut stream, status)?;
+    let mut items = blocks.items;
+    let index = items.len();
+    if let Some((name, arguments)) = item {
+        let id = format!("fc_{}", now.as_nanos());
+        let mut message = json!({
+            "id": id,
+            "call_id": format!("call_{:032x}", rand::random::<u128>()),
+            "type": "function_call",
+            "name": name,
+            "arguments": "",
+            "status": "in_progress",
+        });
         if let Some(s) = &mut stream {
             s.send(
                 "response.output_item.added",
-                json!({"output_index":i,"item":note}),
+                json!({"output_index": index, "item": message}),
             )?;
             s.send(
-                "response.content_part.added",
-                json!({"item_id":id,"output_index":i,"content_index":0,"part":body}),
+                "response.function_call_arguments.delta",
+                json!({"item_id": id, "output_index": index, "delta": arguments}),
             )?;
             s.send(
-                "response.output_text.delta",
-                json!({"item_id":id,"output_index":i,"content_index":0,"delta":text,"logprobs":[]}),
+                "response.function_call_arguments.done",
+                json!({"item_id": id, "output_index": index, "arguments": arguments, "name": name}),
             )?;
         }
-        body["text"] = json!(text);
-        note["content"] = json!([body]);
-        note["status"] = "completed".into();
+        message["arguments"] = arguments.into();
+        message["status"] = status.into();
         if let Some(s) = &mut stream {
             s.send(
-                "response.output_text.done",
-                json!({"item_id":id,"output_index":i,"content_index":0,"text":text,"logprobs":[]}),
-            )?;
-            s.send(
-                "response.content_part.done",
-                json!({"item_id":id,"output_index":i,"content_index":0,"part":body}),
-            )?;
-            s.send(
                 "response.output_item.done",
-                json!({"output_index":i,"item":note}),
+                json!({"output_index": index, "item": message}),
             )?;
         }
-        items.push(note);
+        items.push(message);
     }
-    let index = items.len();
-    match item {
-        Reply::Text(text) => {
-            if input.tools.enabled()
-                && let Some(s) = &mut stream
-            {
-                s.send(
-                    "response.output_item.added",
-                    json!({"output_index": index, "item": message}),
-                )?;
-                s.send(
-                    "response.content_part.added",
-                    json!({"item_id": mid, "output_index": index, "content_index": 0, "part": part}),
-                )?;
-                s.send(
-                    "response.output_text.delta",
-                    json!({"item_id": mid, "output_index": index, "content_index": 0, "delta": text, "logprobs": []}),
-                )?;
-            }
-            part["text"] = text.into();
-            message["content"] = json!([part]);
-        }
-        Reply::Call { name, arguments } => {
-            let id = format!("fc_{}", now.as_nanos());
-            message = json!({
-                "id": id,
-                "call_id": format!("call_{:032x}", rand::random::<u128>()),
-                "type": "function_call",
-                "name": name,
-                "arguments": "",
-                "status": "in_progress",
-            });
-            if let Some(s) = &mut stream {
-                s.send(
-                    "response.output_item.added",
-                    json!({"output_index": index, "item": message}),
-                )?;
-                s.send(
-                    "response.function_call_arguments.delta",
-                    json!({"item_id": id, "output_index": index, "delta": arguments}),
-                )?;
-                s.send(
-                    "response.function_call_arguments.done",
-                    json!({"item_id": id, "output_index": index, "arguments": arguments, "name": name}),
-                )?;
-            }
-            message["arguments"] = arguments.into();
-        }
-    }
-
-    message["status"] = status.into();
     result["status"] = status.into();
-    items.push(message.clone());
     result["output"] = json!(items);
     result["usage"] = json!({
         "input_tokens": out.input_count,
@@ -464,20 +386,6 @@ fn handle(
     }
 
     if let Some(mut s) = stream {
-        if message["type"] == "message" {
-            s.send(
-                "response.output_text.done",
-                json!({"item_id": mid, "output_index": index, "content_index": 0, "text": part["text"], "logprobs": []}),
-            )?;
-            s.send(
-                "response.content_part.done",
-                json!({"item_id": mid, "output_index": index, "content_index": 0, "part": part}),
-            )?;
-        }
-        s.send(
-            "response.output_item.done",
-            json!({"output_index": index, "item": message}),
-        )?;
         s.send(&format!("response.{status}"), json!({"response": result}))?;
         s.end()
     } else {

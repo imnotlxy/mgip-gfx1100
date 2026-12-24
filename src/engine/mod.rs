@@ -9,7 +9,7 @@ use tokenizers::Tokenizer;
 
 pub struct Output {
     pub text: String,
-    pub commentary: Vec<String>,
+    pub function: bool,
     pub reasoning_tokens: usize,
     pub count: usize,
     pub stopped: bool,
@@ -26,17 +26,27 @@ const EOS: u32 = 200001;
 
 // A turn can contain several messages. Only the final one is a reply or tool call.
 // The Responses endpoint is single-call, so yield control on the first invocation.
-fn boundary(id: u32, text: &mut String, commentary: &mut Vec<String>) -> bool {
-    if id != EOM {
-        return matches!(id, EOT | EOS);
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Channel {
+    Reasoning,
+    Commentary,
+    Answer,
+    Function,
+}
+
+impl Channel {
+    fn parse(text: &str) -> Option<Self> {
+        Some(match crate::server::tools::message(text)?.0 {
+            "self" => Self::Reasoning,
+            "commentary" => Self::Commentary,
+            "user" => Self::Answer,
+            _ => Self::Function,
+        })
     }
-    match crate::server::tools::message(text) {
-        Some(("self", _)) => (),
-        Some(("commentary", body)) => commentary.push(body.to_owned()),
-        _ => return true,
+
+    fn continues(self, token: u32) -> bool {
+        token == EOM && matches!(self, Self::Reasoning | Self::Commentary)
     }
-    text.clear();
-    false
 }
 
 /// Restrict only message headers. Encode each complete header so BPE merges
@@ -52,7 +62,7 @@ struct Headers {
 impl Headers {
     fn new(input: &Input, tok: &Tokenizer) -> Result<Self> {
         let mut h = Self::default();
-        if input.tools.enabled() {
+        if input.tools.routed() {
             let encode = |s: &str| {
                 tok.encode(s, false)
                     .map(|e| e.get_ids().to_vec())
@@ -108,7 +118,7 @@ pub fn generate(
     model: &mut Model,
     tok: &Tokenizer,
     input: &Input,
-    mut emit: impl FnMut(&str) -> Result<()>,
+    mut emit: impl FnMut(Channel, Option<&str>) -> Result<()>,
 ) -> Result<Output> {
     let start = Instant::now();
     let (first, cached, row) = model.prefill(&input.tokens, &input.media)?;
@@ -125,34 +135,50 @@ pub fn generate(
         prefill_secs * 1000.
     );
 
-    let tools = input.tools.enabled();
-    let mut decoder = tok.decode_stream(!tools);
-    let mut commentary = Vec::new();
+    let routed = input.tools.routed();
+    let mut decoder = tok.decode_stream(!routed);
+    let mut channel = (!routed).then_some(Channel::Answer);
     let mut reasoning_tokens = 0;
-    let mut segment_start = 0;
     let mut count = 0;
     let mut steps = 0;
-    let mut output = |t, index| -> Result<bool> {
+    let visible =
+        |c| c != Channel::Function && (c != Channel::Reasoning || input.tools.return_reasoning());
+    let mut output = |t| -> Result<bool> {
         if matches!(t, EOM | EOT | EOS) {
-            if !tools {
+            let Some(c) = channel else { return Ok(true) };
+            if !c.continues(t) {
                 return Ok(true);
             }
-            if matches!(crate::server::tools::message(&text), Some(("self", _))) {
-                reasoning_tokens += index - segment_start;
+            if visible(c) {
+                emit(c, None)?;
             }
-            segment_start = index + 1;
+            text.clear();
+            channel = None;
             decoder = tok.decode_stream(false);
-            return Ok(boundary(t, &mut text, &mut commentary));
+            return Ok(false);
+        }
+        if channel == Some(Channel::Reasoning) {
+            reasoning_tokens += 1;
         }
         if let Some(s) = decoder.step(t).map_err(anyhow::Error::from_boxed)? {
-            if !tools {
-                emit(&s)?;
+            if let Some(c) = channel {
+                if visible(c) {
+                    emit(c, Some(&s))?;
+                }
+                if c == Channel::Function {
+                    text += &s;
+                }
+            } else {
+                text += &s;
+                channel = Channel::parse(&text);
+                if channel.is_some_and(|c| c != Channel::Function) {
+                    text.clear();
+                }
             }
-            text += &s;
         }
         Ok(false)
     };
-    let mut stopped = output(next, count)?;
+    let mut stopped = output(next)?;
     if !stopped {
         count += 1;
     }
@@ -177,7 +203,7 @@ pub fn generate(
         loop {
             next = sampler.pick(verified[row], |dst| model.logits(row, dst))?;
             next = headers.constrain(next, |dst| model.logits(row, dst));
-            stopped = output(next, count)?;
+            stopped = output(next)?;
             if stopped {
                 break;
             }
@@ -213,7 +239,7 @@ pub fn generate(
         text,
         count,
         stopped,
-        commentary,
+        function: channel == Some(Channel::Function),
         reasoning_tokens,
         cached,
         input_count: len,
@@ -241,13 +267,16 @@ fn constrain_only_headers() {
 
 #[test]
 fn message_boundaries() {
-    let mut notes = vec![];
-    let mut text = String::from(" to=self<|message|>hidden");
-    assert!(!boundary(EOM, &mut text, &mut notes));
-    assert!(text.is_empty() && notes.is_empty());
-    text.push_str("<|start|>assistant to=commentary<|message|>update");
-    assert!(!boundary(EOM, &mut text, &mut notes));
-    assert_eq!(notes, ["update"]);
-    text.push_str("<|start|>assistant to=user<|message|>done");
-    assert!(boundary(EOT, &mut text, &mut notes));
+    assert_eq!(Channel::parse(" to=self"), None);
+    assert_eq!(
+        Channel::parse(" to=self<|message|>"),
+        Some(Channel::Reasoning)
+    );
+    assert_eq!(
+        Channel::parse("<|start|>assistant to=commentary<|message|>"),
+        Some(Channel::Commentary)
+    );
+    assert!(Channel::Reasoning.continues(EOM));
+    assert!(!Channel::Function.continues(EOM));
+    assert!(!Channel::Answer.continues(EOT));
 }

@@ -249,8 +249,8 @@ impl Input {
         let mut text = String::from("<|begin_of_text|><|start|>system<|message|>");
         let first = &req["input"][0];
         let merge_first =
-            tools.enabled() && matches!(first["role"].as_str(), Some("system" | "developer"));
-        if tools.enabled() {
+            tools.routed() && matches!(first["role"].as_str(), Some("system" | "developer"));
+        if tools.routed() {
             text += "You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\n";
         }
         if let Some(s) = req["instructions"].as_str() {
@@ -270,7 +270,9 @@ impl Input {
                 let mut calls = std::collections::HashMap::new();
                 for (i, m) in messages.iter().enumerate().skip(usize::from(merge_first)) {
                     let consecutive = messages.get(i + 1).is_some_and(|next| {
-                        next["type"] == "function_call" || next["role"] == "assistant"
+                        next["type"] == "function_call"
+                            || next["type"] == "reasoning"
+                            || next["role"] == "assistant"
                     });
                     if let Some(s) = tools::history(m, &mut calls, consecutive)? {
                         text += &s;

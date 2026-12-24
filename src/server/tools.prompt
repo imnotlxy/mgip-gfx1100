@@ -40,7 +40,7 @@ that can span
 Tool Use Constraints:
 You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.
 
-Reasoning strength: 8.
+$STRENGTH
 
 Use the appropriate recipient for each message:
 
